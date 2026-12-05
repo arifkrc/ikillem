@@ -1,0 +1,6 @@
+{
+  "name": "ikillem",
+  "description": "5 saniyede sor, 2 saniyede oy ver. Anonim ve kısa ömürlü A/B oylama akışı.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
