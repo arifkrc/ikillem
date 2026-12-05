@@ -4,12 +4,17 @@ import { useEffect, useRef, useState } from 'react';
 const SOFT_CRIMSON = '#B4433B';
 const INK_DARK = '#191919';
 
-export function IkillemLogo() {
+interface IkillemLogoProps {
+  animationsPaused?: boolean;
+}
+
+export function IkillemLogo({ animationsPaused = false }: IkillemLogoProps) {
   const [animCycle, setAnimCycle] = useState<number>(1);
-  const [isAnimating, setIsAnimating] = useState<boolean>(true);
+  const [isAnimating, setIsAnimating] = useState<boolean>(!animationsPaused);
   const timerRef = useRef<number | null>(null);
 
   const triggerAnimation = () => {
+    if (animationsPaused) return;
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
     }
@@ -22,6 +27,14 @@ export function IkillemLogo() {
   };
 
   useEffect(() => {
+    if (animationsPaused) {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setIsAnimating(false);
+      return;
+    }
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
       setIsAnimating(false);
@@ -31,7 +44,42 @@ export function IkillemLogo() {
         window.clearTimeout(timerRef.current);
       }
     };
-  }, []);
+  }, [animationsPaused]);
+
+  if (animationsPaused) {
+    return (
+      <h1
+        aria-label="ikillem"
+        data-testid="ikillem-logo"
+        className="inline-flex select-none items-baseline font-serif text-2xl font-medium tracking-tight text-[#191919] whitespace-nowrap shrink-0"
+      >
+        <span aria-hidden="true" className="inline-flex items-baseline">
+          <span>iki</span>
+          <span className="relative mx-[1.5px] inline-flex h-[26px] w-[18px] items-end justify-center align-baseline translate-y-[2.5px]">
+            <svg width="9" height="26" viewBox="0 0 9 26" fill="none" className="shrink-0">
+              <path
+                d="M2.6 1.5V21.5H7.1"
+                stroke={SOFT_CRIMSON}
+                strokeWidth="2.85"
+                strokeLinecap="square"
+                strokeLinejoin="miter"
+              />
+            </svg>
+            <svg width="9" height="26" viewBox="0 0 9 26" fill="none" className="ml-[0.5px] shrink-0">
+              <path
+                d="M4.6 1.5V21.5H8.8"
+                stroke={SOFT_CRIMSON}
+                strokeWidth="2.85"
+                strokeLinecap="square"
+                strokeLinejoin="miter"
+              />
+            </svg>
+          </span>
+          <span>em</span>
+        </span>
+      </h1>
+    );
+  }
 
   return (
     <h1
@@ -81,20 +129,20 @@ export function IkillemLogo() {
               strokeLinejoin="miter"
             />
 
-            {/* Phase 1 impact arrow pointing LEFT (opposing side) */}
+            {/* Phase 1 approach arrow pointing RIGHT toward the incoming inverted ⅃ */}
             <motion.g
-              initial={{ opacity: 0, x: 2 }}
+              initial={{ opacity: 0, x: -2 }}
               animate={{
                 opacity: [0, 0, 1, 1, 0, 0],
-                x: [2, 2, -1.6, -1.2, 0, 0],
+                x: [-2, -1.2, 0.6, 1.0, 0, 0],
               }}
               transition={{
                 duration: 2.4,
-                times: [0, 0.43, 0.49, 0.59, 0.65, 1],
+                times: [0, 0.24, 0.34, 0.48, 0.56, 1],
               }}
             >
               <path
-                d="M2.6 21.5H-4.2M-1.5 18.8L-4.4 21.5L-1.5 24.2"
+                d="M4.8 21.5H11.4M8.7 18.8L11.6 21.5L8.7 24.2"
                 stroke="currentColor"
                 strokeWidth="2.1"
                 strokeLinecap="round"
@@ -182,7 +230,28 @@ export function IkillemLogo() {
               }}
             />
 
-            {/* Bottom arrowhead pointing RIGHT (stays longer with left arrow to unify direction before retracting) */}
+            {/* Phase 1 approach arrow pointing LEFT toward the incoming left L */}
+            <motion.g
+              initial={{ opacity: 0, x: 2 }}
+              animate={{
+                opacity: [0, 0, 1, 1, 0, 0],
+                x: [2, 1.2, -0.6, -1.0, 0, 0],
+              }}
+              transition={{
+                duration: 2.4,
+                times: [0, 0.24, 0.34, 0.48, 0.56, 1],
+              }}
+            >
+              <path
+                d="M2.4 21.5H-4.2M-1.5 18.8L-4.4 21.5L-1.5 24.2"
+                stroke="currentColor"
+                strokeWidth="2.1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </motion.g>
+
+            {/* Phase 2 unified decision arrow after collision */}
             <motion.g
               initial={{ opacity: 0, x: -2 }}
               animate={{
@@ -191,7 +260,7 @@ export function IkillemLogo() {
               }}
               transition={{
                 duration: 2.4,
-                times: [0, 0.43, 0.50, 0.91, 0.99],
+                times: [0, 0.55, 0.63, 0.91, 0.99],
               }}
             >
               <path

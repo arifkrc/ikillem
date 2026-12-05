@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Pencil } from 'lucide-react';
+import { Pause, Pencil, Play } from 'lucide-react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
+  clearVisitorSharedResources,
   createBirdRig,
   createConsultationDesk,
   createEnvironmentStage,
@@ -11,6 +12,7 @@ import {
   createSoftShadowTexture,
   createVisitorRig,
   DESK_POSITION,
+  disposeVisitorRig,
   LEFT_QUEUE_WAYPOINTS,
   RIGHT_CROWD_SLOTS,
   SECURITY_GATE_POS,
@@ -43,10 +45,12 @@ interface DeskQueueSceneProps {
   scrollCursor: number;
   activeIndex: number;
   isWheelSpinning: boolean;
+  animationsPaused: boolean;
   lastVoteEvent: VoteReactionEvent | null;
   crowdDeliveryEvent: CrowdDeliveryEvent | null;
   onJumpSteps: (delta: number) => void;
   onSelectFromCrowd: (dilemmaId: string, crowdIndex: number) => void;
+  onToggleAnimations: () => void;
 }
 
 interface DepartingVisitor {
@@ -119,10 +123,12 @@ export function DeskQueueScene({
   scrollCursor,
   activeIndex,
   isWheelSpinning,
+  animationsPaused,
   lastVoteEvent,
   crowdDeliveryEvent,
   onJumpSteps,
   onSelectFromCrowd,
+  onToggleAnimations,
 }: DeskQueueSceneProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
@@ -162,6 +168,7 @@ export function DeskQueueScene({
     scrollCursor,
     activeIndex,
     isWheelSpinning,
+    animationsPaused,
     lastVoteEvent,
     crowdDeliveryEvent,
     onJumpSteps,
@@ -174,6 +181,7 @@ export function DeskQueueScene({
     scrollCursor,
     activeIndex,
     isWheelSpinning,
+    animationsPaused,
     lastVoteEvent,
     crowdDeliveryEvent,
     onJumpSteps,
@@ -197,7 +205,7 @@ export function DeskQueueScene({
     renderer.toneMappingExposure = 1.05;
     renderer.setClearColor(0x000000, 0);
     renderer.setPixelRatio(
-      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5)
     );
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -246,7 +254,7 @@ export function DeskQueueScene({
     const keyLight = new THREE.DirectionalLight(0xfff1d6, 1.72);
     keyLight.position.set(-5.0, 9.5, 6.5);
     keyLight.castShadow = !isSoftwareGl;
-    keyLight.shadow.mapSize.set(isSoftwareGl ? 1024 : 2048, isSoftwareGl ? 1024 : 2048);
+    keyLight.shadow.mapSize.set(isSoftwareGl ? 1024 : 1536, isSoftwareGl ? 1024 : 1536);
     keyLight.shadow.camera.near = 1;
     keyLight.shadow.camera.far = 32;
     keyLight.shadow.camera.left = -13.5;
@@ -377,6 +385,7 @@ export function DeskQueueScene({
     const crowdRigs: VisitorRig[] = RIGHT_CROWD_SLOTS.map((slot, crowdIndex) => {
       const rig = createVisitorRig(`crowd-member-${crowdIndex}`, shadowTex, {
         showBubbleSprite: false,
+        castShadow: crowdIndex < 40,
       });
       rig.root.position.set(slot.x, 0, slot.z);
       rig.root.scale.setScalar(slot.scale);
@@ -463,7 +472,7 @@ export function DeskQueueScene({
           dilemmaIndex: idx,
           question: item.question,
         });
-        rig.bubbleSprite.visible = false;
+        if (rig.bubbleSprite) rig.bubbleSprite.visible = false;
       }
       rebuildInteractables();
     }
@@ -559,6 +568,9 @@ export function DeskQueueScene({
       pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     }
 
+    let needsPausedRender = true;
+    let lastPausedSnap = '';
+
     const handlePointerMove = (e: PointerEvent) => {
       const now = performance.now();
       if (now - lastRaycastMs < 40) return;
@@ -584,6 +596,7 @@ export function DeskQueueScene({
           }
           setHoveredPerson(info);
           renderer.domElement.style.cursor = 'pointer';
+          needsPausedRender = true;
           return;
         }
       }
@@ -592,6 +605,7 @@ export function DeskQueueScene({
         hoveredTarget = null;
         setHoveredPerson(null);
         renderer.domElement.style.cursor = 'default';
+        needsPausedRender = true;
       }
     };
 
@@ -600,6 +614,7 @@ export function DeskQueueScene({
         hoveredTarget = null;
         setHoveredPerson(null);
         renderer.domElement.style.cursor = 'default';
+        needsPausedRender = true;
       }
     };
 
@@ -625,6 +640,7 @@ export function DeskQueueScene({
         if (!targetItem) return;
         hoveredTarget = null;
         setHoveredPerson(null);
+        needsPausedRender = true;
         stateRef.current.onSelectFromCrowd(targetItem.id, data.crowdIndex);
         return;
       }
@@ -664,6 +680,7 @@ export function DeskQueueScene({
       if (visibilityChanged) {
         rebuildInteractables();
       }
+      needsPausedRender = true;
       renderer.render(scene, camera);
     };
 
@@ -673,6 +690,9 @@ export function DeskQueueScene({
     let disposed = false;
     let frameId = 0;
     let lastTime = performance.now();
+    let animElapsedSec = 0;
+    let lastScrollStepMs = 0;
+    let wasPaused = stateRef.current.animationsPaused;
     let lastFrontBubbleKey = '';
     let smoothBubbleX = 0;
     let smoothBubbleY = 0;
@@ -707,7 +727,7 @@ export function DeskQueueScene({
       for (let i = incomingCrowdVisitors.length - 1; i >= 0; i--) {
         if (incomingCrowdVisitors[i].crowdIndex === crowdIndex) {
           scene.remove(incomingCrowdVisitors[i].rig.root);
-          incomingCrowdVisitors[i].rig.bubbleTexture.dispose();
+          disposeVisitorRig(incomingCrowdVisitors[i].rig);
           incomingCrowdVisitors.splice(i, 1);
         }
       }
@@ -737,7 +757,7 @@ export function DeskQueueScene({
       const newRig = createVisitorRig(
         `crowd-member-${crowdIndex}-g${crowdGeneration[crowdIndex]}`,
         shadowTex,
-        { showBubbleSprite: false }
+        { showBubbleSprite: false, castShadow: crowdIndex < 40 }
       );
       const startX = Math.max(currentMaxRightX + 0.8, 7.65 - slot.z * 0.42);
       const startZ = THREE.MathUtils.clamp(slot.z + ((crowdIndex % 3) - 1) * 0.18, -1.25, 4.5);
@@ -768,16 +788,16 @@ export function DeskQueueScene({
       // Finish/remove any in-flight traveler cleanly
       if (travelingVisitor) {
         scene.remove(travelingVisitor.rig.root);
-        travelingVisitor.rig.bubbleTexture.dispose();
+        disposeVisitorRig(travelingVisitor.rig);
         travelingVisitor = null;
       }
 
       // If this dilemma was already sitting in the left queue, remove its old slot rig first
       const existingQueueRig = queueVisitors.get(dilemmaId);
       if (existingQueueRig) {
-        existingQueueRig.bubbleSprite.visible = false;
+        if (existingQueueRig.bubbleSprite) existingQueueRig.bubbleSprite.visible = false;
         scene.remove(existingQueueRig.root);
-        existingQueueRig.bubbleTexture.dispose();
+        disposeVisitorRig(existingQueueRig);
         queueVisitors.delete(dilemmaId);
       }
 
@@ -787,7 +807,7 @@ export function DeskQueueScene({
           if (qInfo.slotOffset === LEFT_QUEUE_COUNT - 1 && qId !== dilemmaId) {
             const fourthRig = queueVisitors.get(qId);
             if (fourthRig) {
-              fourthRig.bubbleSprite.visible = false;
+              if (fourthRig.bubbleSprite) fourthRig.bubbleSprite.visible = false;
               queueWalkIns.delete(qId);
               queueVisitors.delete(qId);
               const pos0 = fourthRig.root.position.clone();
@@ -937,32 +957,105 @@ export function DeskQueueScene({
       };
     }
 
+    function settleAllActiveMotionsForPause() {
+      for (let i = incomingCrowdVisitors.length - 1; i >= 0; i--) {
+        const inc = incomingCrowdVisitors[i];
+        scene.remove(inc.rig.root);
+        disposeVisitorRig(inc.rig);
+        const slot = RIGHT_CROWD_SLOTS[inc.crowdIndex];
+        if (crowdRigs[inc.crowdIndex] && slot) {
+          crowdRigs[inc.crowdIndex].root.position.set(slot.x, 0, slot.z);
+          crowdRigs[inc.crowdIndex].root.visible = slot.x <= currentMaxRightX;
+        }
+      }
+      incomingCrowdVisitors.length = 0;
+
+      if (travelingVisitor) {
+        scene.remove(travelingVisitor.rig.root);
+        disposeVisitorRig(travelingVisitor.rig);
+        travelingVisitor = null;
+      }
+
+      for (let i = departingVisitors.length - 1; i >= 0; i--) {
+        const dep = departingVisitors[i];
+        scene.remove(dep.rig.root);
+        disposeVisitorRig(dep.rig);
+      }
+      departingVisitors.length = 0;
+      queueWalkIns.clear();
+
+      for (let c = 0; c < crowdJostles.length; c++) {
+        crowdJostles[c].x = 0;
+        crowdJostles[c].z = 0;
+        crowdJostles[c].vx = 0;
+        crowdJostles[c].vz = 0;
+        crowdJostles[c].bumpTimer = 0;
+        crowdJostles[c].bumpYaw = 0;
+      }
+      guardOpenTimer = 0;
+      ropeLiftAmount = 0;
+      frontCelebrateTimer = 0;
+      frontCelebrateChoice = null;
+    }
+
     function tick() {
       if (disposed) return;
 
       const now = performance.now();
       const delta = Math.min((now - lastTime) / 1000, 0.08);
       lastTime = now;
-      const elapsedSec = now / 1000;
 
       const {
         dilemmas: list,
         scrollCursor: cursor,
-        activeIndex: currentActive,
         isWheelSpinning: spinning,
+        animationsPaused: paused,
         lastVoteEvent: voteEv,
         crowdDeliveryEvent: deliveryEv,
         cameraPitchDeg: targetPitchDeg,
       } = stateRef.current;
 
-      // Apply live user-adjusted camera pitch angle smoothly around focal target
       const pitchRad = THREE.MathUtils.degToRad(targetPitchDeg);
       const desiredCamY = cameraTarget.y + cameraRadius * Math.sin(pitchRad);
       const desiredCamZ = cameraRadius * Math.cos(pitchRad);
-      if (
+      const camMoving =
         Math.abs(camera.position.y - desiredCamY) > 0.002 ||
-        Math.abs(camera.position.z - desiredCamZ) > 0.002
-      ) {
+        Math.abs(camera.position.z - desiredCamZ) > 0.002;
+
+      const hoveredKey = hoveredTarget
+        ? hoveredTarget.zone === 'crowd'
+          ? `c${hoveredTarget.crowdIndex}`
+          : `q${hoveredTarget.dilemmaId}`
+        : 'none';
+      const pausedSnap = `${cursor}:${list.length}:${spinning}:${targetPitchDeg.toFixed(2)}:${deliveryEv?.seq ?? 0}:${voteEv?.seq ?? 0}:${hoveredKey}:${lastFrontBubbleKey}`;
+
+      if (!paused) {
+        animElapsedSec += delta;
+        needsPausedRender = true;
+      } else {
+        if (!wasPaused || pausedSnap !== lastPausedSnap || camMoving) {
+          needsPausedRender = true;
+        }
+        if (!wasPaused) {
+          settleAllActiveMotionsForPause();
+        }
+      }
+      wasPaused = paused;
+      lastPausedSnap = pausedSnap;
+
+      if (paused && !needsPausedRender) {
+        if (isSoftwareGl) {
+          frameId = window.setTimeout(tick, 60);
+        } else {
+          frameId = requestAnimationFrame(tick);
+        }
+        return;
+      }
+
+      const elapsedSec = animElapsedSec;
+
+      // Apply live user-adjusted camera pitch angle smoothly around focal target
+      if (camMoving) {
         camera.position.y = THREE.MathUtils.damp(camera.position.y, desiredCamY, 12, delta);
         camera.position.z = THREE.MathUtils.damp(camera.position.z, desiredCamZ, 12, delta);
         camera.lookAt(cameraTarget);
@@ -985,10 +1078,12 @@ export function DeskQueueScene({
         }
       }
 
-      // Trigger crowd-to-desk walk when user clicks someone on the right
+      // Trigger crowd-to-desk walk when user clicks someone on the right (instant when paused)
       if (deliveryEv && deliveryEv.seq !== lastHandledDeliverySeq) {
         lastHandledDeliverySeq = deliveryEv.seq;
-        launchCrowdTraveler(deliveryEv.dilemmaId, deliveryEv.crowdIndex);
+        if (!paused) {
+          launchCrowdTraveler(deliveryEv.dilemmaId, deliveryEv.crowdIndex);
+        }
       }
 
       // 1. Advance incoming crowd newcomers walking from far right screen boundary into the crowd
@@ -1016,7 +1111,7 @@ export function DeskQueueScene({
           const oldRig = crowdRigs[inc.crowdIndex];
           if (oldRig) {
             scene.remove(oldRig.root);
-            oldRig.bubbleTexture.dispose();
+            disposeVisitorRig(oldRig);
           }
           inc.rig.root.position.set(inc.targetX, 0, inc.targetZ);
           inc.rig.root.scale.setScalar(inc.targetScale);
@@ -1069,9 +1164,68 @@ export function DeskQueueScene({
         }
       }
 
-      // 3. Left 4-person queue sync (pauses intermediate spins so left queue steps calmly)
-      if (!spinning) {
+      // 3. Left 4-person queue sync (calmed during rapid scrolling; instant snap when animations are paused)
+      if (paused) {
+        if (cursor !== lastHandledCursor) {
+          lastHandledCursor = cursor;
+        }
+        if (voteEv && voteEv.seq !== lastHandledVoteSeq) {
+          lastHandledVoteSeq = voteEv.seq;
+        }
+        const desiredIds = new Set<string>();
+        const visibleCount = Math.min(LEFT_QUEUE_COUNT, list.length);
+        queueSlotInfo.clear();
+
+        for (let slot = 0; slot < visibleCount; slot++) {
+          const idx = wrapIndex(cursor + slot, list.length);
+          const item = list[idx];
+          desiredIds.add(item.id);
+          queueSlotInfo.set(item.id, {
+            slotOffset: slot,
+            dilemmaIndex: idx,
+            question: item.question,
+          });
+          const target = LEFT_QUEUE_WAYPOINTS[slot];
+          const rig = getOrCreateQueueVisitor(item.id, target.x, target.z);
+          rig.root.position.set(target.x, 0, target.z);
+          const lookTarget = slot === 0 ? DESK_POSITION : LEFT_QUEUE_WAYPOINTS[slot - 1];
+          rig.root.rotation.y = Math.atan2(lookTarget.z - target.z, -(lookTarget.x - target.x));
+
+          const isHovered =
+            hoveredTarget?.zone === 'queue' && hoveredTarget.dilemmaId === item.id;
+          rig.root.scale.setScalar(isHovered ? 1.07 : 1.0);
+          (rig.focusRing.material as THREE.MeshBasicMaterial).opacity = isHovered
+            ? 0.55
+            : slot === 0
+              ? 0.25
+              : 0;
+          if (rig.bubbleSprite) rig.bubbleSprite.visible = false;
+          rig.leftLegPivot.rotation.z = 0;
+          rig.rightLegPivot.rotation.z = 0;
+          rig.leftArmPivot.rotation.z = 0;
+          rig.rightArmPivot.rotation.z = 0;
+          rig.bodyGroup.position.y = 0;
+        }
+
+        for (const [id, rig] of queueVisitors.entries()) {
+          if (!desiredIds.has(id)) {
+            if (rig.bubbleSprite) rig.bubbleSprite.visible = false;
+            queueWalkIns.delete(id);
+            queueVisitors.delete(id);
+            scene.remove(rig.root);
+            disposeVisitorRig(rig);
+            rebuildInteractables();
+          }
+        }
+      } else if (!spinning) {
+        let isRapidScroll = false;
         if (cursor !== lastHandledCursor && list.length > 0) {
+          const stepMagnitude = Math.abs(cursor - lastHandledCursor);
+          const msSincePrevStep = now - lastScrollStepMs;
+          lastScrollStepMs = now;
+          isRapidScroll =
+            stepMagnitude > 1 || msSincePrevStep < 460 || queueWalkIns.size >= 1;
+
           const prevFrontIdx = wrapIndex(lastHandledCursor, list.length);
           const prevFrontItem = list[prevFrontIdx];
           const stepForward = cursor > lastHandledCursor;
@@ -1086,9 +1240,16 @@ export function DeskQueueScene({
 
             if (!newVisibleIds.has(prevFrontItem.id)) {
               const isServedCelebrate = frontCelebrateTimer > 0 && stepForward;
-              exiting.bubbleSprite.visible = false;
+              if (exiting.bubbleSprite) exiting.bubbleSprite.visible = false;
               queueVisitors.delete(prevFrontItem.id);
               rebuildInteractables();
+              if (isRapidScroll && departingVisitors.length >= 2) {
+                const oldest = departingVisitors.shift();
+                if (oldest) {
+                  scene.remove(oldest.rig.root);
+                  disposeVisitorRig(oldest.rig);
+                }
+              }
               const exitCurve = isServedCelebrate
                 ? new THREE.CatmullRomCurve3(
                     [
@@ -1105,16 +1266,16 @@ export function DeskQueueScene({
               departingVisitors.push({
                 rig: exiting,
                 elapsed: 0,
-                duration: isServedCelebrate ? 2.15 : 1.7,
+                duration: isServedCelebrate ? 2.15 : isRapidScroll ? 1.05 : 1.7,
                 celebrating: isServedCelebrate,
                 exitCurve,
               });
             }
           }
 
-          // Lift the right-side security rope whenever a new guest enters from outside
-          // (either a new 4th person stepping forward or the prior front person returning on scroll-up)
-          guardOpenTimer = Math.max(guardOpenTimer, 1.55);
+          if (!isRapidScroll) {
+            guardOpenTimer = Math.max(guardOpenTimer, 1.45);
+          }
           frontCelebrateTimer = 0;
           frontCelebrateChoice = null;
           lastHandledCursor = cursor;
@@ -1149,20 +1310,22 @@ export function DeskQueueScene({
           }
 
           const alreadyExists = queueVisitors.has(item.id);
-          const entrant = !alreadyExists
-            ? pickCrowdEntrantSlot(item.id, crowdIdsBeforeSync)
-            : null;
+          // During rapid scrolling, avoid tearing people out of the right-side crowd; step calmly from the office threshold instead
+          const entrant =
+            !alreadyExists && !isRapidScroll
+              ? pickCrowdEntrantSlot(item.id, crowdIdsBeforeSync)
+              : null;
+          const target = LEFT_QUEUE_WAYPOINTS[slot];
           const rig = getOrCreateQueueVisitor(
             item.id,
-            entrant ? entrant.startX : 3.35,
-            entrant ? entrant.startZ : 0.04,
+            entrant ? entrant.startX : isRapidScroll ? target.x + 1.25 : 3.35,
+            entrant ? entrant.startZ : isRapidScroll ? target.z - 0.15 : 0.04,
             entrant?.seedKey
           );
-          const target = LEFT_QUEUE_WAYPOINTS[slot];
           const prevX = rig.root.position.x;
           const prevZ = rig.root.position.z;
 
-          // New entrant emerges from their random right-crowd spot, weaves/nudges through the crowd, and crosses the gate
+          // New entrant emerges from their random right-crowd spot ONLY during calm scrolling
           if (!alreadyExists && entrant) {
             const endPos = new THREE.Vector3(target.x, 0, target.z);
             const weavePts = buildCrowdWeavePoints(entrant.startX, entrant.startZ);
@@ -1221,8 +1384,8 @@ export function DeskQueueScene({
               queueWalkIns.delete(item.id);
             }
           } else {
-            rig.root.position.x = THREE.MathUtils.damp(prevX, target.x, 3.4, delta);
-            rig.root.position.z = THREE.MathUtils.damp(prevZ, target.z, 3.4, delta);
+            rig.root.position.x = THREE.MathUtils.damp(prevX, target.x, 3.8, delta);
+            rig.root.position.z = THREE.MathUtils.damp(prevZ, target.z, 3.8, delta);
 
             const lookTarget = slot === 0 ? DESK_POSITION : LEFT_QUEUE_WAYPOINTS[slot - 1];
             const dx = lookTarget.x - rig.root.position.x;
@@ -1249,7 +1412,7 @@ export function DeskQueueScene({
             delta
           );
 
-          rig.bubbleSprite.visible = false;
+          if (rig.bubbleSprite) rig.bubbleSprite.visible = false;
 
           if (isWalking) {
             const walkCycle = elapsedSec * 6.8;
@@ -1278,29 +1441,34 @@ export function DeskQueueScene({
         // Anyone pushed off the back of the 4-person queue turns around and walks behind the center card edge
         for (const [id, rig] of queueVisitors.entries()) {
           if (!desiredIds.has(id)) {
-            rig.bubbleSprite.visible = false;
+            if (rig.bubbleSprite) rig.bubbleSprite.visible = false;
             queueWalkIns.delete(id);
             queueVisitors.delete(id);
             rebuildInteractables();
-            const pos0 = rig.root.position.clone();
-            const turnOutCurve = new THREE.CatmullRomCurve3(
-              [
-                pos0,
-                new THREE.Vector3(pos0.x + 0.65, 0, pos0.z - 0.14),
-                new THREE.Vector3(-2.35, 0, pos0.z * 0.55),
-                new THREE.Vector3(-0.75, 0, 0.35),
-              ],
-              false,
-              'centripetal',
-              0.5
-            );
-            departingVisitors.push({
-              rig,
-              elapsed: 0,
-              duration: 1.25,
-              celebrating: false,
-              exitCurve: turnOutCurve,
-            });
+            if (isRapidScroll && departingVisitors.length >= 2) {
+              scene.remove(rig.root);
+              disposeVisitorRig(rig);
+            } else {
+              const pos0 = rig.root.position.clone();
+              const turnOutCurve = new THREE.CatmullRomCurve3(
+                [
+                  pos0,
+                  new THREE.Vector3(pos0.x + 0.65, 0, pos0.z - 0.14),
+                  new THREE.Vector3(-2.35, 0, pos0.z * 0.55),
+                  new THREE.Vector3(-0.75, 0, 0.35),
+                ],
+                false,
+                'centripetal',
+                0.5
+              );
+              departingVisitors.push({
+                rig,
+                elapsed: 0,
+                duration: isRapidScroll ? 0.95 : 1.25,
+                celebrating: false,
+                exitCurve: turnOutCurve,
+              });
+            }
           }
         }
       } else if (travelingVisitor) {
@@ -1311,7 +1479,7 @@ export function DeskQueueScene({
           const target = LEFT_QUEUE_WAYPOINTS[nextSlot];
           const prevX = rig.root.position.x;
           const prevZ = rig.root.position.z;
-          rig.bubbleSprite.visible = false;
+          if (rig.bubbleSprite) rig.bubbleSprite.visible = false;
           rig.root.position.x = THREE.MathUtils.damp(prevX, target.x, 3.6, delta);
           rig.root.position.z = THREE.MathUtils.damp(prevZ, target.z, 3.6, delta);
 
@@ -1397,7 +1565,7 @@ export function DeskQueueScene({
 
         if (dep.elapsed >= dep.duration) {
           scene.remove(dep.rig.root);
-          dep.rig.bubbleTexture.dispose();
+          disposeVisitorRig(dep.rig);
           departingVisitors.splice(i, 1);
         }
       }
@@ -1449,131 +1617,184 @@ export function DeskQueueScene({
         }
       }
 
-      // 6. Update Right Outside Crowd (including gentle parting & jostle recoil when walkers brush past)
+      // 6. Update Right Outside Crowd (paused cleanly when animationsPaused; calmer sway & gentler parting otherwise)
       for (let c = 0; c < crowdRigs.length; c++) {
         const rig = crowdRigs[c];
         if (!rig.root.visible) continue;
         const slot = RIGHT_CROWD_SLOTS[c];
-        const jostle = crowdJostles[c];
-
-        for (let w = 0; w < activeCrowdWalkers.length; w++) {
-          const walker = activeCrowdWalkers[w];
-          const curX = slot.x + jostle.x;
-          const curZ = slot.z + jostle.z;
-          const dx = curX - walker.x;
-          const dz = curZ - walker.z;
-          const dist = Math.hypot(dx, dz);
-          if (dist < 0.84) {
-            const safeDist = Math.max(0.08, dist);
-            const nx = dx / safeDist;
-            const nz = dz / safeDist;
-            // Sideways-biased push so bystanders dodge left/right cleanly out of the walker's path
-            const push = ((0.84 - dist) / 0.84) * 6.4;
-            jostle.vx += (nx * 0.65 + (c % 2 === 0 ? 0.35 : -0.35)) * push * delta;
-            jostle.vz += (nz * 1.15 + (nz >= 0 ? 0.25 : -0.25)) * push * delta;
-            jostle.bumpTimer = 0.45;
-            jostle.bumpYaw = THREE.MathUtils.clamp(
-              Math.atan2(walker.z - curZ, -(walker.x - curX)) * 0.45,
-              -0.55,
-              0.55
-            );
-          }
-        }
-
-        // Spring bystanders smoothly back to their standing slot once the walker passes
-        const fx = -jostle.x * 16 - jostle.vx * 6.4;
-        const fz = -jostle.z * 16 - jostle.vz * 6.4;
-        jostle.vx += fx * delta;
-        jostle.vz += fz * delta;
-        jostle.x = THREE.MathUtils.clamp(jostle.x + jostle.vx * delta, -0.46, 0.46);
-        jostle.z = THREE.MathUtils.clamp(jostle.z + jostle.vz * delta, -0.46, 0.46);
-        if (jostle.bumpTimer > 0) {
-          jostle.bumpTimer = Math.max(0, jostle.bumpTimer - delta);
-        }
-
-        rig.root.position.set(slot.x + jostle.x, 0, slot.z + jostle.z);
-        rig.bodyGroup.rotation.z = THREE.MathUtils.damp(
-          rig.bodyGroup.rotation.z,
-          THREE.MathUtils.clamp(-jostle.vx * 0.08, -0.18, 0.18),
-          10,
-          delta
-        );
-
-        const moveSpeed = Math.hypot(jostle.vx, jostle.vz);
-        if (moveSpeed > 0.14) {
-          const stepPhase = elapsedSec * 12 + c;
-          rig.leftLegPivot.rotation.z = Math.sin(stepPhase) * 0.24;
-          rig.rightLegPivot.rotation.z = -Math.sin(stepPhase) * 0.24;
-        } else {
-          rig.leftLegPivot.rotation.z = THREE.MathUtils.damp(rig.leftLegPivot.rotation.z, 0, 8, delta);
-          rig.rightLegPivot.rotation.z = THREE.MathUtils.damp(rig.rightLegPivot.rotation.z, 0, 8, delta);
-        }
-
         const isHovered =
           hoveredTarget?.zone === 'crowd' && hoveredTarget.crowdIndex === c;
 
-        const targetScale = isHovered ? slot.scale * 1.11 : slot.scale;
-        const nextScale = THREE.MathUtils.damp(rig.root.scale.x, targetScale, 9, delta);
-        rig.root.scale.setScalar(nextScale);
+        if (paused) {
+          rig.root.position.set(slot.x, 0, slot.z);
+          rig.bodyGroup.rotation.z = 0;
+          rig.bodyGroup.position.y = 0;
+          rig.headGroup.rotation.y = 0;
+          rig.leftLegPivot.rotation.z = 0;
+          rig.rightLegPivot.rotation.z = 0;
+          rig.leftArmPivot.rotation.z = 0;
+          rig.rightArmPivot.rotation.z = -0.14;
+          rig.root.scale.setScalar(isHovered ? slot.scale * 1.1 : slot.scale);
+          (rig.focusRing.material as THREE.MeshBasicMaterial).opacity = isHovered ? 0.65 : 0.0;
+          continue;
+        }
 
-        const swayY = Math.sin(elapsedSec * 1.35 + slot.phase) * 0.02;
+        const jostle = crowdJostles[c];
+        const hasJostleActivity =
+          activeCrowdWalkers.length > 0 ||
+          Math.abs(jostle.x) > 0.0005 ||
+          Math.abs(jostle.z) > 0.0005 ||
+          Math.abs(jostle.vx) > 0.0005 ||
+          Math.abs(jostle.vz) > 0.0005 ||
+          jostle.bumpTimer > 0;
+
+        if (hasJostleActivity) {
+          for (let w = 0; w < activeCrowdWalkers.length; w++) {
+            const walker = activeCrowdWalkers[w];
+            const curX = slot.x + jostle.x;
+            const curZ = slot.z + jostle.z;
+            const dx = curX - walker.x;
+            const dz = curZ - walker.z;
+            const dist = Math.hypot(dx, dz);
+            if (dist < 0.78) {
+              const safeDist = Math.max(0.08, dist);
+              const nx = dx / safeDist;
+              const nz = dz / safeDist;
+              const push = ((0.78 - dist) / 0.78) * 3.1;
+              jostle.vx += (nx * 0.65 + (c % 2 === 0 ? 0.35 : -0.35)) * push * delta;
+              jostle.vz += (nz * 1.05 + (nz >= 0 ? 0.2 : -0.2)) * push * delta;
+              jostle.bumpTimer = 0.38;
+              jostle.bumpYaw = THREE.MathUtils.clamp(
+                Math.atan2(walker.z - curZ, -(walker.x - curX)) * 0.35,
+                -0.42,
+                0.42
+              );
+            }
+          }
+
+          // Spring bystanders smoothly back to their standing slot once the walker passes
+          const fx = -jostle.x * 14 - jostle.vx * 6.8;
+          const fz = -jostle.z * 14 - jostle.vz * 6.8;
+          jostle.vx += fx * delta;
+          jostle.vz += fz * delta;
+          jostle.x = THREE.MathUtils.clamp(jostle.x + jostle.vx * delta, -0.30, 0.30);
+          jostle.z = THREE.MathUtils.clamp(jostle.z + jostle.vz * delta, -0.30, 0.30);
+          if (jostle.bumpTimer > 0) {
+            jostle.bumpTimer = Math.max(0, jostle.bumpTimer - delta);
+          }
+
+          rig.root.position.set(slot.x + jostle.x, 0, slot.z + jostle.z);
+          rig.bodyGroup.rotation.z = THREE.MathUtils.damp(
+            rig.bodyGroup.rotation.z,
+            THREE.MathUtils.clamp(-jostle.vx * 0.06, -0.14, 0.14),
+            10,
+            delta
+          );
+
+          const moveSpeed = Math.hypot(jostle.vx, jostle.vz);
+          if (moveSpeed > 0.16) {
+            const stepPhase = elapsedSec * 10 + c;
+            rig.leftLegPivot.rotation.z = Math.sin(stepPhase) * 0.18;
+            rig.rightLegPivot.rotation.z = -Math.sin(stepPhase) * 0.18;
+          } else {
+            rig.leftLegPivot.rotation.z = THREE.MathUtils.damp(rig.leftLegPivot.rotation.z, 0, 8, delta);
+            rig.rightLegPivot.rotation.z = THREE.MathUtils.damp(rig.rightLegPivot.rotation.z, 0, 8, delta);
+          }
+        } else {
+          if (jostle.x !== 0 || jostle.z !== 0) {
+            jostle.x = 0;
+            jostle.z = 0;
+            jostle.vx = 0;
+            jostle.vz = 0;
+            rig.root.position.set(slot.x, 0, slot.z);
+          }
+          if (rig.bodyGroup.rotation.z !== 0) rig.bodyGroup.rotation.z = 0;
+          if (rig.leftLegPivot.rotation.z !== 0) rig.leftLegPivot.rotation.z = 0;
+          if (rig.rightLegPivot.rotation.z !== 0) rig.rightLegPivot.rotation.z = 0;
+        }
+
+        const targetScale = isHovered ? slot.scale * 1.11 : slot.scale;
+        if (Math.abs(rig.root.scale.x - targetScale) > 0.001) {
+          rig.root.scale.setScalar(THREE.MathUtils.damp(rig.root.scale.x, targetScale, 9, delta));
+        }
+
+        const swayY = Math.sin(elapsedSec * 1.15 + slot.phase) * 0.013;
         rig.bodyGroup.position.y = swayY;
-        const baseHeadYaw = Math.sin(elapsedSec * 0.85 + slot.phase * 1.7) * 0.08;
+        const baseHeadYaw = Math.sin(elapsedSec * 0.72 + slot.phase * 1.7) * 0.045;
         rig.headGroup.rotation.y =
           jostle.bumpTimer > 0 ? jostle.bumpYaw : baseHeadYaw;
-        rig.leftArmPivot.rotation.z = isHovered
-          ? 0.45 + Math.sin(elapsedSec * 4.5) * 0.1
-          : THREE.MathUtils.damp(rig.leftArmPivot.rotation.z, 0, 6, delta);
-        rig.rightArmPivot.rotation.z = isHovered
-          ? -0.55 - Math.sin(elapsedSec * 4.5) * 0.1
-          : THREE.MathUtils.damp(rig.rightArmPivot.rotation.z, -0.14, 6, delta);
+
+        if (isHovered) {
+          rig.leftArmPivot.rotation.z = 0.45 + Math.sin(elapsedSec * 4.5) * 0.1;
+          rig.rightArmPivot.rotation.z = -0.55 - Math.sin(elapsedSec * 4.5) * 0.1;
+        } else {
+          if (Math.abs(rig.leftArmPivot.rotation.z) > 0.002) {
+            rig.leftArmPivot.rotation.z = THREE.MathUtils.damp(rig.leftArmPivot.rotation.z, 0, 6, delta);
+          }
+          if (Math.abs(rig.rightArmPivot.rotation.z + 0.14) > 0.002) {
+            rig.rightArmPivot.rotation.z = THREE.MathUtils.damp(rig.rightArmPivot.rotation.z, -0.14, 6, delta);
+          }
+        }
 
         const ringMat = rig.focusRing.material as THREE.MeshBasicMaterial;
-        ringMat.opacity = THREE.MathUtils.damp(
-          ringMat.opacity,
-          isHovered ? 0.65 : 0.0,
-          8,
-          delta
-        );
+        const targetRingOpacity = isHovered ? 0.65 : 0.0;
+        if (Math.abs(ringMat.opacity - targetRingOpacity) > 0.002) {
+          ringMat.opacity = THREE.MathUtils.damp(
+            ringMat.opacity,
+            targetRingOpacity,
+            8,
+            delta
+          );
+        }
       }
 
-      consultant.headGroup.rotation.z = Math.sin(elapsedSec * 1.4) * 0.035;
-      consultant.leftArmPivot.rotation.z = Math.sin(elapsedSec * 5.2) * 0.04;
-      consultant.rightArmPivot.rotation.z = -Math.sin(elapsedSec * 5.2) * 0.04;
+      if (paused) {
+        consultant.headGroup.rotation.z = 0;
+        consultant.leftArmPivot.rotation.z = 0;
+        consultant.rightArmPivot.rotation.z = 0;
+        securityBarrier.ropePivot.rotation.x = 0;
+        securityBarrier.leftArmPivot.rotation.z = -0.15;
+        securityBarrier.rightArmPivot.rotation.z = 0.08;
+        securityBarrier.guardHeadGroup.rotation.y = 0;
+      } else {
+        consultant.headGroup.rotation.z = Math.sin(elapsedSec * 1.4) * 0.035;
+        consultant.leftArmPivot.rotation.z = Math.sin(elapsedSec * 5.2) * 0.04;
+        consultant.rightArmPivot.rotation.z = -Math.sin(elapsedSec * 5.2) * 0.04;
 
-      // 7. Advance graceful cross-sky birds along randomized spline routes (generating fresh paths upon completion)
-      for (let b = 0; b < birdActors.length; b++) {
-        const bird = birdActors[b];
-        bird.elapsed += delta;
-        let t = bird.elapsed / bird.duration;
-        if (t >= 1) {
-          bird.curve = pickRandomBirdRoute();
-          bird.elapsed = 0;
-          bird.duration = 12 + Math.random() * 8;
-          t = 0;
+        // 7. Advance graceful cross-sky birds along randomized spline routes (paused cleanly when animationsPaused)
+        for (let b = 0; b < birdActors.length; b++) {
+          const bird = birdActors[b];
+          bird.elapsed += delta;
+          let t = bird.elapsed / bird.duration;
+          if (t >= 1) {
+            bird.curve = pickRandomBirdRoute();
+            bird.elapsed = 0;
+            bird.duration = 12 + Math.random() * 8;
+            t = 0;
+          }
+          bird.curve.getPoint(t, _birdPos);
+          bird.curve.getPoint(Math.min(1, t + 0.025), _birdAhead);
+          bird.rig.root.position.copy(_birdPos);
+
+          const bdx = _birdAhead.x - _birdPos.x;
+          const bdz = _birdAhead.z - _birdPos.z;
+          const bdy = _birdAhead.y - _birdPos.y;
+          const targetYaw = Math.atan2(-bdz, bdx);
+          bird.rig.root.rotation.y = THREE.MathUtils.damp(
+            bird.rig.root.rotation.y,
+            targetYaw,
+            6,
+            delta
+          );
+          bird.rig.root.rotation.z = THREE.MathUtils.clamp(bdy * 1.4, -0.22, 0.22);
+
+          // Alternate rhythmic wingbeats with calm glides
+          const glideCycle = Math.sin(elapsedSec * 0.75 + bird.flapOffset);
+          const flapAmp = glideCycle > -0.35 ? 0.58 : 0.08;
+          const flap = Math.sin(elapsedSec * 9.5 + bird.flapOffset * 2.0) * flapAmp;
+          bird.rig.leftWingPivot.rotation.x = flap;
+          bird.rig.rightWingPivot.rotation.x = -flap;
         }
-        bird.curve.getPoint(t, _birdPos);
-        bird.curve.getPoint(Math.min(1, t + 0.025), _birdAhead);
-        bird.rig.root.position.copy(_birdPos);
-
-        const bdx = _birdAhead.x - _birdPos.x;
-        const bdz = _birdAhead.z - _birdPos.z;
-        const bdy = _birdAhead.y - _birdPos.y;
-        const targetYaw = Math.atan2(-bdz, bdx);
-        bird.rig.root.rotation.y = THREE.MathUtils.damp(
-          bird.rig.root.rotation.y,
-          targetYaw,
-          6,
-          delta
-        );
-        bird.rig.root.rotation.z = THREE.MathUtils.clamp(bdy * 1.4, -0.22, 0.22);
-
-        // Alternate rhythmic wingbeats with calm glides
-        const glideCycle = Math.sin(elapsedSec * 0.75 + bird.flapOffset);
-        const flapAmp = glideCycle > -0.35 ? 0.58 : 0.08;
-        const flap = Math.sin(elapsedSec * 9.5 + bird.flapOffset * 2.0) * flapAmp;
-        bird.rig.leftWingPivot.rotation.x = flap;
-        bird.rig.rightWingPivot.rotation.x = -flap;
       }
 
       // Keep crisp vector DOM speech bubble pinned above the front visitor (slot 0)
@@ -1612,10 +1833,10 @@ export function DeskQueueScene({
               frontRig.root.position.z
             );
             const screen = worldToScreen(headProjPos, camera, w, h);
-            const smoothFloatPx = Math.sin(elapsedSec * 1.9) * 3.4;
+            const smoothFloatPx = paused ? 0 : Math.sin(elapsedSec * 1.9) * 3.4;
             const targetX = screen.x;
             const targetY = screen.y + smoothFloatPx;
-            if (!hasSmoothBubblePos) {
+            if (!hasSmoothBubblePos || paused) {
               smoothBubbleX = targetX;
               smoothBubbleY = targetY;
               hasSmoothBubblePos = true;
@@ -1653,6 +1874,9 @@ export function DeskQueueScene({
       }
 
       renderer.render(scene, camera);
+      if (paused) {
+        needsPausedRender = false;
+      }
 
       if (isSoftwareGl) {
         afterDraw(tick);
@@ -1675,6 +1899,9 @@ export function DeskQueueScene({
       renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
 
       scene.traverse((obj) => {
+        if ((obj as THREE.InstancedMesh).isInstancedMesh) {
+          (obj as THREE.InstancedMesh).dispose();
+        }
         if ((obj as THREE.Mesh).isMesh) {
           const mesh = obj as THREE.Mesh;
           mesh.geometry?.dispose();
@@ -1691,6 +1918,7 @@ export function DeskQueueScene({
         }
       });
 
+      clearVisitorSharedResources();
       shadowTex.dispose();
       envTarget.dispose();
       renderer.dispose();
@@ -1771,7 +1999,7 @@ export function DeskQueueScene({
           <span className="hidden truncate xl:inline">Üzerine gel, tıkla ve içeri al</span>
         </div>
 
-        {/* Live Camera Angle Picker so user can test and report their preferred angle */}
+        {/* Live Camera Angle Picker + Animation Pause Toggle */}
         <div
           onClick={(e) => e.stopPropagation()}
           onPointerMove={(e) => e.stopPropagation()}
@@ -1830,6 +2058,28 @@ export function DeskQueueScene({
                 Sıfırla
               </button>
             )}
+          </div>
+          <div className="mt-0.5 border-t border-[#E6E2D8] pt-1.5">
+            <button
+              type="button"
+              onClick={onToggleAnimations}
+              aria-pressed={animationsPaused}
+              data-testid="toggle-animations-button"
+              className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-[#191919] ${
+                animationsPaused
+                  ? 'border-[#191919] bg-[#191919] text-white'
+                  : 'border-[#D8D4CB] bg-white text-[#191919] hover:border-[#191919]'
+              }`}
+            >
+              <span className="flex items-center gap-1.5">
+                {animationsPaused ? (
+                  <Play className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Pause className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{animationsPaused ? 'Animasyonları başlat' : 'Animasyonları durdur'}</span>
+              </span>
+            </button>
           </div>
         </div>
 

@@ -6,9 +6,11 @@
 }
 
 @layer base {
-  html {
+  html,
+  body {
     font-family: var(--font-sans);
     background-color: #FBF9F5;
     color: #191919;
+    overscroll-behavior: none;
   }
 }

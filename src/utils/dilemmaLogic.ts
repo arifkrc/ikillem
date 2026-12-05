@@ -26,7 +26,7 @@ export interface WindowSlot {
 
 export const FOCUS_WINDOW_OFFSETS: readonly FocusOffset[] = [-1, 0, 1, 2, 3];
 
-export const QUESTION_MAX_LENGTH = 140;
+export const QUESTION_MAX_LENGTH = 250;
 export const OPTION_MAX_LENGTH = 50;
 
 export function filterActiveDilemmas(dilemmas: Dilemma[], nowMs: number = Date.now()): Dilemma[] {

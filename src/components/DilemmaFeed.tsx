@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from 'motion/react';
+import { MotionConfig } from 'motion/react';
 import {
   useCallback,
   useEffect,
@@ -6,7 +6,6 @@ import {
   useRef,
   useState,
   type TouchEvent,
-  type WheelEvent,
 } from 'react';
 import { createInitialMockDilemmas } from '../data/mockDilemmas';
 import {
@@ -33,6 +32,7 @@ import { IkillemLogo } from './IkillemLogo';
 const DEVICE_ID_KEY = 'ikillem_device_id';
 const VOTES_STORAGE_KEY = 'ikillem_user_votes';
 const CUSTOM_DILEMMAS_KEY = 'ikillem_custom_dilemmas';
+const ANIMATIONS_PAUSED_KEY = 'ikillem_animations_paused';
 
 function readStoredVotes(): Record<string, VoteChoice> {
   try {
@@ -108,10 +108,23 @@ export function DilemmaFeed() {
   const [scrollDirection, setScrollDirection] = useState<1 | -1>(1);
   const [focusedOption, setFocusedOption] = useState<VoteChoice>('A');
   const [isWheelSpinning, setIsWheelSpinning] = useState<boolean>(false);
+  const [animationsPaused, setAnimationsPaused] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(ANIMATIONS_PAUSED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [lastVoteEvent, setLastVoteEvent] = useState<VoteReactionEvent | null>(null);
   const [crowdDeliveryEvent, setCrowdDeliveryEvent] = useState<CrowdDeliveryEvent | null>(null);
 
+  const centerStreamRef = useRef<HTMLDivElement | null>(null);
+  const isHoveringFeedRef = useRef<boolean>(false);
+  const lastClickZoneRef = useRef<'feed' | 'outside'>('outside');
   const wheelLockRef = useRef<number>(0);
+  const wheelLastEventMsRef = useRef<number>(0);
+  const wheelLastDeltaAbsRef = useRef<number>(0);
+  const wheelGestureActiveRef = useRef<boolean>(false);
   const wheelDeltaAccRef = useRef<number>(0);
   const touchStartYRef = useRef<number | null>(null);
   const voteSeqRef = useRef<number>(0);
@@ -129,6 +142,22 @@ export function DilemmaFeed() {
       autoAdvanceTimerRef.current = null;
     }
   }, []);
+
+  const toggleAnimationsPaused = useCallback(() => {
+    setAnimationsPaused((prev) => {
+      const next = !prev;
+      if (next) {
+        clearSpinTimers();
+        setIsWheelSpinning(false);
+      }
+      try {
+        localStorage.setItem(ANIMATIONS_PAUSED_KEY, String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }, [clearSpinTimers]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -185,6 +214,27 @@ export function DilemmaFeed() {
         seq: deliverySeqRef.current,
       });
 
+      // When animations are paused, promote cleanly and immediately without slot-spinning
+      if (animationsPaused) {
+        setDilemmas((prevDilemmas) => {
+          const activeIds = new Set(
+            filterActiveDilemmas(prevDilemmas, Date.now()).map((d) => d.id)
+          );
+          const activeSubset = prevDilemmas.filter((d) => activeIds.has(d.id));
+          const promoted = promoteDilemmaToFront(
+            activeSubset,
+            targetDilemmaId,
+            originActiveIdx
+          );
+          const expired = prevDilemmas.filter((d) => !activeIds.has(d.id));
+          setScrollDirection(-1);
+          setScrollCursor(promoted.newActiveIndex);
+          return [...promoted.dilemmas, ...expired];
+        });
+        setIsWheelSpinning(false);
+        return;
+      }
+
       setIsWheelSpinning(true);
 
       const spinDirection: 1 | -1 = Math.random() > 0.35 ? 1 : -1;
@@ -225,7 +275,7 @@ export function DilemmaFeed() {
         spinTimersRef.current.push(timerId);
       });
     },
-    [activeDilemmas, clearSpinTimers]
+    [activeDilemmas, animationsPaused, clearSpinTimers]
   );
 
   const handleVote = useCallback(
@@ -315,19 +365,97 @@ export function DilemmaFeed() {
     userVotes,
   ]);
 
-  const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
-    if (isAskModalOpen || isWheelSpinning) return;
-    const now = Date.now();
-    if (now - wheelLockRef.current < 220) return;
+  useEffect(() => {
+    const handleWindowPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && centerStreamRef.current?.contains(target)) {
+        lastClickZoneRef.current = 'feed';
+      } else {
+        lastClickZoneRef.current = 'outside';
+      }
+    };
+    window.addEventListener('pointerdown', handleWindowPointerDown, true);
+    return () => window.removeEventListener('pointerdown', handleWindowPointerDown, true);
+  }, []);
 
-    wheelDeltaAccRef.current += e.deltaY;
-    if (Math.abs(wheelDeltaAccRef.current) >= 34) {
-      const direction = wheelDeltaAccRef.current > 0 ? 1 : -1;
-      stepCursor(direction);
-      wheelDeltaAccRef.current = 0;
-      wheelLockRef.current = now;
-    }
-  };
+  useEffect(() => {
+    const handleNativeWheel = (e: globalThis.WheelEvent) => {
+      if (isAskModalOpen) return;
+      if (e.ctrlKey) return;
+
+      const target = e.target as Node | null;
+      const hoveredFeed =
+        isHoveringFeedRef.current ||
+        Boolean(target && centerStreamRef.current?.contains(target));
+      const lastClickedFeed = lastClickZoneRef.current === 'feed';
+
+      if (!hoveredFeed && !lastClickedFeed) {
+        if (window.innerWidth >= 1024) {
+          e.preventDefault();
+        }
+        return;
+      }
+
+      // Prevent touchpad pull-to-refresh / overscroll bounce when scrolling questions
+      e.preventDefault();
+
+      if (isWheelSpinning) return;
+
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaY) < 8) {
+        return;
+      }
+
+      const now = Date.now();
+      const gapMs = now - wheelLastEventMsRef.current;
+      const rawDeltaY = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaY;
+      const absDelta = Math.abs(rawDeltaY);
+      const prevAbs = wheelLastDeltaAbsRef.current;
+      wheelLastEventMsRef.current = now;
+      wheelLastDeltaAbsRef.current = absDelta;
+
+      // Any pause >115ms between wheel events indicates a new gesture/tick rather than inertia tail
+      if (gapMs > 115) {
+        wheelDeltaAccRef.current = 0;
+        wheelGestureActiveRef.current = false;
+      }
+
+      // Absorb remaining touchpad momentum tail from the current flick unless user sharply re-accelerates
+      if (wheelGestureActiveRef.current) {
+        const elapsedSinceStep = now - wheelLockRef.current;
+        const sharpNewSurge =
+          elapsedSinceStep > 280 &&
+          absDelta >= 28 &&
+          absDelta > prevAbs * 1.65 + 16;
+        if (!sharpNewSurge) {
+          return;
+        }
+        wheelGestureActiveRef.current = false;
+        wheelDeltaAccRef.current = 0;
+      }
+
+      if (now - wheelLockRef.current < 280) return;
+
+      if (
+        wheelDeltaAccRef.current !== 0 &&
+        Math.sign(rawDeltaY) !== 0 &&
+        Math.sign(rawDeltaY) !== Math.sign(wheelDeltaAccRef.current)
+      ) {
+        wheelDeltaAccRef.current = 0;
+      }
+
+      wheelDeltaAccRef.current += rawDeltaY;
+      if (Math.abs(wheelDeltaAccRef.current) >= 46) {
+        const direction = wheelDeltaAccRef.current > 0 ? 1 : -1;
+        stepCursor(direction);
+        wheelDeltaAccRef.current = 0;
+        wheelLockRef.current = now;
+        wheelGestureActiveRef.current = true;
+      }
+    };
+
+    window.addEventListener('wheel', handleNativeWheel, { passive: false });
+    return () => window.removeEventListener('wheel', handleNativeWheel);
+  }, [isAskModalOpen, isWheelSpinning, stepCursor]);
 
   const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
     touchStartYRef.current = e.touches[0].clientY;
@@ -387,44 +515,59 @@ export function DilemmaFeed() {
           : 'none';
 
   return (
-    <div
-      onWheel={handleWheel}
-      onTouchStart={handleTouchStart}
-      onTouchEnd={handleTouchEnd}
-      data-active-index={activeDilemmaIndex}
-      data-scroll-cursor={scrollCursor}
-      data-spinning={isWheelSpinning ? 'true' : 'false'}
-      className="relative flex min-h-screen w-full justify-center bg-[#F7F4EE] lg:h-dvh lg:overflow-hidden"
-    >
-      {/* Full-Viewport Flanking Three.js Stage (Left Desk+4 Queue & Right 28-Person Crowd) */}
-      <DeskQueueScene
-        dilemmas={activeDilemmas}
-        scrollCursor={scrollCursor}
-        activeIndex={activeDilemmaIndex}
-        isWheelSpinning={isWheelSpinning}
-        lastVoteEvent={lastVoteEvent}
-        crowdDeliveryEvent={crowdDeliveryEvent}
-        onJumpSteps={stepCursor}
-        onSelectFromCrowd={handleSelectFromCrowd}
-      />
+    <MotionConfig reducedMotion="user">
+      <div
+        data-active-index={activeDilemmaIndex}
+        data-scroll-cursor={scrollCursor}
+        data-spinning={isWheelSpinning ? 'true' : 'false'}
+        data-animations-paused={animationsPaused ? 'true' : 'false'}
+        className="relative flex min-h-screen w-full justify-center overscroll-none bg-[#F7F4EE] lg:h-dvh lg:overflow-hidden"
+      >
+        {/* Full-Viewport Flanking Three.js Stage (Left Desk+4 Queue & Right 28-Person Crowd) */}
+        <DeskQueueScene
+          dilemmas={activeDilemmas}
+          scrollCursor={scrollCursor}
+          activeIndex={activeDilemmaIndex}
+          isWheelSpinning={isWheelSpinning}
+          animationsPaused={animationsPaused}
+          lastVoteEvent={lastVoteEvent}
+          crowdDeliveryEvent={crowdDeliveryEvent}
+          onJumpSteps={stepCursor}
+          onSelectFromCrowd={handleSelectFromCrowd}
+          onToggleAnimations={toggleAnimationsPaused}
+        />
 
-      {/* Centered Editorial Stream Column */}
-      <div className="relative z-10 flex min-h-screen w-full max-w-[540px] flex-col bg-white sm:border-x sm:border-[#E5E3DD] lg:h-dvh">
+        {/* Centered Editorial Stream Column */}
+        <div
+          ref={centerStreamRef}
+          data-testid="center-stream-column"
+          onPointerEnter={() => {
+            isHoveringFeedRef.current = true;
+          }}
+          onPointerMove={() => {
+            isHoveringFeedRef.current = true;
+          }}
+          onPointerLeave={() => {
+            isHoveringFeedRef.current = false;
+          }}
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+          className="relative z-10 flex min-h-screen w-full max-w-[540px] flex-col overscroll-none bg-white sm:border-x sm:border-[#E5E3DD] lg:h-dvh"
+        >
+          {/* Unified Stream Header with Full-Bleed Bottom Hairline */}
+          <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[#E5E3DD] px-5 py-2.5 sm:px-7">
+            <div className="flex items-baseline gap-3">
+              <IkillemLogo animationsPaused={animationsPaused} />
+            </div>
 
-        {/* Unified Stream Header with Full-Bleed Bottom Hairline */}
-        <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[#E5E3DD] px-5 py-2.5 sm:px-7">
-          <div className="flex items-baseline gap-3">
-            <IkillemLogo />
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setIsAskModalOpen(true)}
-            className="min-h-[38px] whitespace-nowrap shrink-0 rounded-full bg-[#191919] px-5 py-1.5 text-sm font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#191919]"
-          >
-            Sor
-          </button>
-        </header>
+            <button
+              type="button"
+              onClick={() => setIsAskModalOpen(true)}
+              className="min-h-[38px] whitespace-nowrap shrink-0 rounded-full bg-[#191919] px-5 py-1.5 text-sm font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#191919]"
+            >
+              Sor
+            </button>
+          </header>
 
         {/* 5-Item Ergonomic Wheel Focus Window ([-1, 0, 1, 2, 3]) */}
         <main
@@ -458,18 +601,19 @@ export function DilemmaFeed() {
                 if (!slot.dilemma) return null;
 
                 return (
-                  <DilemmaItem
-                    key={slot.virtualIndex}
-                    dilemma={slot.dilemma}
-                    offset={slot.offset}
-                    direction={scrollDirection}
-                    userVote={userVotes[slot.dilemma.id]}
-                    focusedOption={slot.offset === 0 ? focusedOption : undefined}
-                    nowMs={nowMs}
-                    onVote={handleVote}
-                    onFocusClick={() => stepCursor(slot.offset)}
-                    onOptionFocus={slot.offset === 0 ? setFocusedOption : undefined}
-                  />
+                    <DilemmaItem
+                      key={slot.virtualIndex}
+                      dilemma={slot.dilemma}
+                      offset={slot.offset}
+                      direction={scrollDirection}
+                      userVote={userVotes[slot.dilemma.id]}
+                      focusedOption={slot.offset === 0 ? focusedOption : undefined}
+                      animationsPaused={animationsPaused}
+                      nowMs={nowMs}
+                      onVote={handleVote}
+                      onFocusClick={() => stepCursor(slot.offset)}
+                      onOptionFocus={slot.offset === 0 ? setFocusedOption : undefined}
+                    />
                 );
               })}
             </div>
@@ -511,11 +655,12 @@ export function DilemmaFeed() {
         />
       </div>
 
-      <AskDilemmaModal
-        isOpen={isAskModalOpen}
-        onClose={() => setIsAskModalOpen(false)}
-        onSubmit={handleCreateDilemma}
-      />
-    </div>
+        <AskDilemmaModal
+          isOpen={isAskModalOpen}
+          onClose={() => setIsAskModalOpen(false)}
+          onSubmit={handleCreateDilemma}
+        />
+      </div>
+    </MotionConfig>
   );
 }

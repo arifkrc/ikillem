@@ -135,6 +135,30 @@ test('createDilemmaRecord validates empty or over-limit inputs', () => {
   assert.equal(created.question, 'Kahve mi çay mı?');
   assert.equal(created.option_a, 'Kahve');
   assert.equal(created.option_b, 'Çay');
+
+  const maxQuestion = 'a'.repeat(250);
+  const maxCreated = createDilemmaRecord({
+    question: maxQuestion,
+    optionA: 'A',
+    optionB: 'B',
+    durationMinutes: 60,
+    deviceId: 'dev-1',
+    nowMs: BASE_NOW,
+  });
+  assert.ok(maxCreated);
+  assert.equal(maxCreated.question.length, 250);
+
+  assert.equal(
+    createDilemmaRecord({
+      question: 'a'.repeat(251),
+      optionA: 'A',
+      optionB: 'B',
+      durationMinutes: 60,
+      deviceId: 'dev-1',
+      nowMs: BASE_NOW,
+    }),
+    null
+  );
 });
 
 test('formatRemainingTime formats minutes, hours, and expired', () => {

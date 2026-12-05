@@ -14,6 +14,7 @@ interface DilemmaItemProps {
   direction: 1 | -1;
   userVote?: VoteChoice;
   focusedOption?: VoteChoice;
+  animationsPaused?: boolean;
   nowMs: number;
   onVote: (dilemmaId: string, choice: VoteChoice) => void;
   onFocusClick: () => void;
@@ -26,6 +27,7 @@ export function DilemmaItem({
   direction,
   userVote,
   focusedOption,
+  animationsPaused = false,
   nowMs,
   onVote,
   onFocusClick,
@@ -71,11 +73,11 @@ export function DilemmaItem({
 
   return (
     <motion.article
-      layout="position"
-      initial={{ opacity: 0, y: direction > 0 ? 16 : -16 }}
+      layout={animationsPaused ? false : 'position'}
+      initial={animationsPaused ? false : { opacity: 0, y: direction > 0 ? 16 : -16 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{
-        duration: 0.22,
+        duration: animationsPaused ? 0 : 0.22,
         ease: [0.22, 1, 0.36, 1],
       }}
       data-offset={offset}
@@ -101,7 +103,7 @@ export function DilemmaItem({
           rotateX,
         }}
         transition={{
-          duration: 0.22,
+          duration: animationsPaused ? 0 : 0.22,
           ease: [0.22, 1, 0.36, 1],
         }}
         style={{
@@ -226,7 +228,7 @@ export function DilemmaItem({
                         scaleX: hasVoted ? item.percent / 100 : 0,
                       }}
                       transition={{
-                        duration: 0.36,
+                        duration: animationsPaused ? 0 : 0.36,
                         ease: [0.16, 1, 0.3, 1],
                       }}
                       style={{ transformOrigin: 'left center' }}
