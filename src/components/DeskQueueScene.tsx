@@ -4,13 +4,18 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   clearVisitorSharedResources,
+  CONSULTANT_POSITION,
   createBirdRig,
   createConsultationDesk,
+  createDeskNameplate,
   createEnvironmentStage,
+  createOfficeCertificates,
+  createOfficeChair,
   createSeatedConsultant,
   createSecurityBarrierRig,
   createSoftShadowTexture,
   createVisitorRig,
+  CROWD_FILL_ORDER,
   DESK_POSITION,
   disposeVisitorRig,
   LEFT_QUEUE_WAYPOINTS,
@@ -20,10 +25,10 @@ import {
   type BirdRig,
   type VisitorRig,
 } from '../scene/deskQueueBuilders';
+import type { CertificateTrio, CertificateVariant } from './CertificateModal';
 import {
-  getLeftQueueIds,
-  syncCrowdSlotDilemmaIds,
-  wrapIndex,
+  ADVISOR_NAME_MAX_LENGTH,
+  normalizeAdvisorName,
   type Dilemma,
   type VoteChoice,
 } from '../utils/dilemmaLogic';
@@ -40,17 +45,36 @@ export interface CrowdDeliveryEvent {
   seq: number;
 }
 
+export interface CrowdGrowthToast {
+  id: number;
+  headline: string;
+  tone: 'majority' | 'minority' | 'close';
+}
+
+export type ConsultantEntranceMode = 'waiting' | 'entering' | 'seated';
+
 interface DeskQueueSceneProps {
   dilemmas: Dilemma[];
+  officeQueue: Dilemma[];
+  outsideQueue: Dilemma[];
   scrollCursor: number;
   activeIndex: number;
   isWheelSpinning: boolean;
   animationsPaused: boolean;
+  advisorName: string;
+  answeredCount: number;
+  answeredIds?: readonly string[];
+  crowdToast: CrowdGrowthToast | null;
+  consultantEntranceMode: ConsultantEntranceMode;
+  certificates: CertificateTrio;
   lastVoteEvent: VoteReactionEvent | null;
   crowdDeliveryEvent: CrowdDeliveryEvent | null;
   onJumpSteps: (delta: number) => void;
   onSelectFromCrowd: (dilemmaId: string, crowdIndex: number) => void;
+  onCrowdTravelerReady?: (dilemmaId: string) => void;
+  onSelectCertificate: (variant: CertificateVariant) => void;
   onToggleAnimations: () => void;
+  onChangeAdvisorName: (name: string) => void;
 }
 
 interface DepartingVisitor {
@@ -68,6 +92,7 @@ interface TravelingVisitor {
   curve: THREE.CatmullRomCurve3;
   elapsed: number;
   duration: number;
+  notifiedReady?: boolean;
 }
 
 interface IncomingCrowdVisitor {
@@ -81,6 +106,7 @@ interface IncomingCrowdVisitor {
   targetYaw: number;
   elapsed: number;
   duration: number;
+  curve?: THREE.CatmullRomCurve3;
 }
 
 interface QueueWalkIn {
@@ -98,8 +124,6 @@ interface HoveredPersonInfo {
   screenY: number;
   isFront: boolean;
 }
-
-const OFFICE_TITLE_KEY = 'ikillem_office_title';
 
 const LEFT_QUEUE_COUNT = LEFT_QUEUE_WAYPOINTS.length;
 
@@ -120,19 +144,31 @@ function detectSoftwareWebGL(): boolean {
 
 export function DeskQueueScene({
   dilemmas,
+  officeQueue,
+  outsideQueue,
   scrollCursor,
   activeIndex,
   isWheelSpinning,
   animationsPaused,
+  advisorName,
+  answeredCount,
+  answeredIds,
+  crowdToast,
+  consultantEntranceMode,
+  certificates,
   lastVoteEvent,
   crowdDeliveryEvent,
   onJumpSteps,
   onSelectFromCrowd,
+  onCrowdTravelerReady,
+  onSelectCertificate,
   onToggleAnimations,
+  onChangeAdvisorName,
 }: DeskQueueSceneProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const frontBubbleRef = useRef<HTMLDivElement | null>(null);
+  const consultantTagRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
   const [hoveredPerson, setHoveredPerson] = useState<HoveredPersonInfo | null>(null);
   const [frontBubble, setFrontBubble] = useState<{
@@ -140,52 +176,63 @@ export function DeskQueueScene({
     mode: 'front' | 'voted_a' | 'voted_b';
   } | null>(null);
   const [cameraPitchDeg, setCameraPitchDeg] = useState<number>(28);
-  const [officeTitle, setOfficeTitle] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem(OFFICE_TITLE_KEY);
-      return saved && saved.trim().length > 0 ? saved : 'Danışma Ofisi';
-    } catch {
-      return 'Danışma Ofisi';
-    }
-  });
   const [isEditingTitle, setIsEditingTitle] = useState<boolean>(false);
-  const [titleDraft, setTitleDraft] = useState<string>(officeTitle);
+  const [titleDraft, setTitleDraft] = useState<string>(advisorName);
 
-  const commitOfficeTitle = () => {
-    const clean = titleDraft.trim() || 'Danışma Ofisi';
-    setOfficeTitle(clean);
+  useEffect(() => {
+    if (!isEditingTitle) {
+      setTitleDraft(advisorName);
+    }
+  }, [advisorName, isEditingTitle]);
+
+  const commitAdvisorName = () => {
+    const clean = normalizeAdvisorName(titleDraft);
     setTitleDraft(clean);
     setIsEditingTitle(false);
-    try {
-      localStorage.setItem(OFFICE_TITLE_KEY, clean);
-    } catch {
-      // Ignore storage errors
-    }
+    onChangeAdvisorName(clean);
   };
 
   const stateRef = useRef({
     dilemmas,
+    officeQueue,
+    outsideQueue,
     scrollCursor,
     activeIndex,
     isWheelSpinning,
     animationsPaused,
+    advisorName,
+    answeredCount,
+    answeredIds: answeredIds ?? ([] as readonly string[]),
+    consultantEntranceMode,
+    certificates,
     lastVoteEvent,
     crowdDeliveryEvent,
     onJumpSteps,
     onSelectFromCrowd,
+    onCrowdTravelerReady,
+    onSelectCertificate,
     cameraPitchDeg,
   });
 
   stateRef.current = {
     dilemmas,
+    officeQueue,
+    outsideQueue,
     scrollCursor,
     activeIndex,
     isWheelSpinning,
     animationsPaused,
+    advisorName,
+    answeredCount,
+    answeredIds: answeredIds ?? ([] as readonly string[]),
+    consultantEntranceMode,
+    certificates,
     lastVoteEvent,
     crowdDeliveryEvent,
     onJumpSteps,
     onSelectFromCrowd,
+    onCrowdTravelerReady,
+    onSelectCertificate,
     cameraPitchDeg,
   };
 
@@ -270,11 +317,92 @@ export function DeskQueueScene({
     scene.add(rimLight);
 
     const shadowTex = createSoftShadowTexture();
+    const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
     const stage = createEnvironmentStage(shadowTex);
-    const desk = createConsultationDesk(shadowTex);
+    const deskRig = createConsultationDesk(shadowTex);
+    const deskNameplate = createDeskNameplate(stateRef.current.advisorName, maxAnisotropy);
+    deskRig.group.add(deskNameplate.group);
+    const officeCertificates = createOfficeCertificates(
+      stateRef.current.advisorName,
+      stateRef.current.answeredCount,
+      stateRef.current.certificates,
+      maxAnisotropy
+    );
+    const officeChair = createOfficeChair(shadowTex);
     const consultant = createSeatedConsultant(shadowTex);
     const securityBarrier = createSecurityBarrierRig(shadowTex);
-    scene.add(stage, desk, consultant.root, securityBarrier.root);
+    scene.add(
+      stage,
+      officeCertificates.group,
+      deskRig.group,
+      officeChair,
+      consultant.root,
+      securityBarrier.root
+    );
+
+    const certificateHitMeshes = officeCertificates.hitTargets.map((t) => t.mesh);
+    let hoveredCertificate: CertificateVariant | null = null;
+
+    // Clean entrance walk spline from the bottom-front open cobblestone doorway (right of the green hedge),
+    // curving across the office rug past the desk front and floor lamp right into the waiting chair.
+    const consultantWalkCurve = new THREE.CatmullRomCurve3(
+      [
+        new THREE.Vector3(-4.35, 0, 4.95),
+        new THREE.Vector3(-4.48, 0, 2.55),
+        new THREE.Vector3(-5.18, 0, 1.82),
+        new THREE.Vector3(-6.18, 0, 1.18),
+        new THREE.Vector3(-6.68, 0, 0.36),
+        new THREE.Vector3(CONSULTANT_POSITION.x, 0, CONSULTANT_POSITION.z),
+      ],
+      false,
+      'centripetal',
+      0.5
+    );
+
+    type EntrancePhase = 'waiting' | 'walk' | 'sit' | 'open_laptop' | 'seated';
+    let lastRequestedEntranceMode: ConsultantEntranceMode = stateRef.current.consultantEntranceMode;
+    let entrancePhase: EntrancePhase =
+      stateRef.current.consultantEntranceMode === 'seated'
+        ? 'seated'
+        : stateRef.current.consultantEntranceMode === 'entering'
+          ? 'walk'
+          : 'waiting';
+    let entranceElapsed = 0;
+
+    const LAPTOP_CLOSED_ROT_Z = Math.PI / 2;
+    const LAPTOP_OPEN_ROT_Z = -0.22;
+    const SEATED_LEG_ROT_Z = Math.PI / 2 - 0.08;
+
+    const applyConsultantWaitingState = () => {
+      consultant.root.visible = false;
+      consultant.root.position.set(-4.35, 0, 4.95);
+      deskRig.laptopLidPivot.rotation.z = LAPTOP_CLOSED_ROT_Z;
+      deskRig.screenMat.emissiveIntensity = 0.0;
+    };
+
+    const applyConsultantSeatedState = () => {
+      consultant.root.visible = true;
+      consultant.root.position.set(CONSULTANT_POSITION.x, 0, CONSULTANT_POSITION.z);
+      consultant.root.rotation.y = -0.22;
+      consultant.bodyGroup.position.y = 0;
+      consultant.leftLegPivot.rotation.z = SEATED_LEG_ROT_Z;
+      consultant.rightLegPivot.rotation.z = SEATED_LEG_ROT_Z;
+      consultant.leftArmPivot.rotation.z = 0;
+      consultant.rightArmPivot.rotation.z = 0;
+      deskRig.laptopLidPivot.rotation.z = LAPTOP_OPEN_ROT_Z;
+      deskRig.screenMat.emissiveIntensity = 0.44;
+    };
+
+    if (entrancePhase === 'waiting') {
+      applyConsultantWaitingState();
+    } else if (entrancePhase === 'seated') {
+      applyConsultantSeatedState();
+    } else {
+      consultant.root.visible = true;
+      consultant.root.position.set(-4.35, 0, 4.95);
+      deskRig.laptopLidPivot.rotation.z = LAPTOP_CLOSED_ROT_Z;
+      deskRig.screenMat.emissiveIntensity = 0.0;
+    }
 
     // 5 graceful birds with randomized cross-sky spline routes across BOTH left park & right street/park
     interface BirdActor {
@@ -342,17 +470,32 @@ export function DeskQueueScene({
 
     const _birdPos = new THREE.Vector3();
     const _birdAhead = new THREE.Vector3();
+    const _curvePos = new THREE.Vector3();
+    const _curveAhead = new THREE.Vector3();
+    const _desiredIds = new Set<string>();
+    const _previousOutsidePos = new Map<string, { x: number; z: number }>();
+    const _activeCrowdWalkers: Array<{ x: number; z: number }> = [];
+    let cachedViewportW = initWidth;
+    let cachedViewportH = initHeight;
+    let cachedListRef: readonly Dilemma[] | null = null;
+    let cachedOfficeRef: readonly Dilemma[] | null = null;
+    let cachedOutsideRef: readonly Dilemma[] | null = null;
+    let cachedAnsweredRef: readonly string[] | null = null;
+    let cachedOfficeKey = '';
+    let cachedOutsideKey = '';
+    let cachedOutsideIdSet = new Set<string>();
+    let cachedAnsweredIdSet = new Set<string>();
+    let interactablesDirty = false;
 
-    // Stable ID binding per crowd slot — strictly kept distinct from the 4 active left-queue dilemmas
-    let crowdDilemmaIds: string[] = syncCrowdSlotDilemmaIds(
-      stateRef.current.dilemmas,
-      stateRef.current.scrollCursor,
-      [],
-      RIGHT_CROWD_SLOTS.length,
-      LEFT_QUEUE_COUNT
-    );
-    let lastSyncedQueueKey = '';
-    const crowdGeneration = new Array<number>(RIGHT_CROWD_SLOTS.length).fill(0);
+    // Strict 1-to-1 mapping: every visible outside character corresponds to ONE real outsideQueue dilemma.
+    // No duplicates, no invented replacements, no arbitrary counts.
+    const outsideSlotById = new Map<string, number>();
+    const outsideIdBySlot: Array<string | null> = new Array(RIGHT_CROWD_SLOTS.length).fill(null);
+    const crowdRigs: Array<VisitorRig | null> = new Array(RIGHT_CROWD_SLOTS.length).fill(null);
+    const pendingOutsideOrigins = new Map<string, { x: number; z: number }>();
+    let lastOutsideKey = '';
+    let lastOfficeKey = '';
+
     const crowdJostles = RIGHT_CROWD_SLOTS.map(() => ({
       x: 0,
       z: 0,
@@ -361,9 +504,8 @@ export function DeskQueueScene({
       bumpTimer: 0,
       bumpYaw: 0,
     }));
-    let nextReplacementOffset = RIGHT_CROWD_SLOTS.length;
 
-    // Left 4-person queue state
+    // Left office queue state (0..4 real officeQueue dilemmas)
     const queueVisitors = new Map<string, VisitorRig>();
     const queueWalkIns = new Map<string, QueueWalkIn>();
     const departingVisitors: DepartingVisitor[] = [];
@@ -381,24 +523,6 @@ export function DeskQueueScene({
 
     let currentMaxRightX = getMaxVisibleRightX(initWidth / initHeight);
 
-    // Right outside sidewalk crowd state (responsive count based on browser width)
-    const crowdRigs: VisitorRig[] = RIGHT_CROWD_SLOTS.map((slot, crowdIndex) => {
-      const rig = createVisitorRig(`crowd-member-${crowdIndex}`, shadowTex, {
-        showBubbleSprite: false,
-        castShadow: crowdIndex < 40,
-      });
-      rig.root.position.set(slot.x, 0, slot.z);
-      rig.root.scale.setScalar(slot.scale);
-      rig.root.rotation.y = slot.yawBias;
-      rig.root.visible = slot.x <= currentMaxRightX;
-      rig.hitMesh.userData = {
-        zone: 'crowd',
-        crowdIndex,
-      };
-      scene.add(rig.root);
-      return rig;
-    });
-
     const interactables: THREE.Mesh[] = [];
     function rebuildInteractables() {
       interactables.length = 0;
@@ -406,11 +530,172 @@ export function DeskQueueScene({
         interactables.push(rig.hitMesh);
       }
       for (let c = 0; c < crowdRigs.length; c++) {
-        if (crowdRigs[c].root.visible) {
-          interactables.push(crowdRigs[c].hitMesh);
+        const rig = crowdRigs[c];
+        if (rig && rig.root.visible) {
+          interactables.push(rig.hitMesh);
         }
       }
     }
+
+    function findEmptyVisibleOutsideSlot(): number {
+      for (let r = 0; r < CROWD_FILL_ORDER.length; r++) {
+        const slotIdx = CROWD_FILL_ORDER[r];
+        if (
+          outsideIdBySlot[slotIdx] === null &&
+          RIGHT_CROWD_SLOTS[slotIdx].x <= currentMaxRightX
+        ) {
+          return slotIdx;
+        }
+      }
+      for (let r = 0; r < CROWD_FILL_ORDER.length; r++) {
+        const slotIdx = CROWD_FILL_ORDER[r];
+        if (outsideIdBySlot[slotIdx] === null) {
+          return slotIdx;
+        }
+      }
+      return -1;
+    }
+
+    function removeIncomingForSlot(slotIdx: number) {
+      for (let i = incomingCrowdVisitors.length - 1; i >= 0; i--) {
+        if (incomingCrowdVisitors[i].crowdIndex === slotIdx) {
+          scene.remove(incomingCrowdVisitors[i].rig.root);
+          disposeVisitorRig(incomingCrowdVisitors[i].rig);
+          incomingCrowdVisitors.splice(i, 1);
+        }
+      }
+    }
+
+    function syncOutsideCrowd(
+      targetOutside: readonly Dilemma[],
+      allowWalkIn: boolean
+    ) {
+      const desiredIds = new Set(targetOutside.map((d) => d.id));
+      let changed = false;
+
+      // 1. Vacate any slot whose real dilemma left outsideQueue (answered or moved into office)
+      for (let c = 0; c < outsideIdBySlot.length; c++) {
+        const occupantId = outsideIdBySlot[c];
+        if (occupantId && !desiredIds.has(occupantId)) {
+          outsideSlotById.delete(occupantId);
+          outsideIdBySlot[c] = null;
+          removeIncomingForSlot(c);
+          const rig = crowdRigs[c];
+          if (rig) {
+            scene.remove(rig.root);
+            disposeVisitorRig(rig);
+            crowdRigs[c] = null;
+          }
+          changed = true;
+        }
+      }
+
+      // 2. Assign each real waiting dilemma that lacks a spot into an empty visible slot
+      for (let i = 0; i < targetOutside.length; i++) {
+        const item = targetOutside[i];
+        // Never duplicate someone currently mid-walk to the desk
+        if (travelingVisitor && travelingVisitor.dilemmaId === item.id) {
+          continue;
+        }
+        const existingSlot = outsideSlotById.get(item.id);
+        if (existingSlot !== undefined) {
+          const rig = crowdRigs[existingSlot];
+          const slot = RIGHT_CROWD_SLOTS[existingSlot];
+          if (rig && slot) {
+            const shouldShow = slot.x <= currentMaxRightX;
+            if (rig.root.visible !== shouldShow) {
+              rig.root.visible = shouldShow;
+              changed = true;
+            }
+          }
+          continue;
+        }
+
+        const slotIdx = findEmptyVisibleOutsideSlot();
+        if (slotIdx === -1) break;
+
+        const slot = RIGHT_CROWD_SLOTS[slotIdx];
+        outsideSlotById.set(item.id, slotIdx);
+        outsideIdBySlot[slotIdx] = item.id;
+        removeIncomingForSlot(slotIdx);
+
+        const origin = pendingOutsideOrigins.get(item.id);
+        pendingOutsideOrigins.delete(item.id);
+
+        const rig = createVisitorRig(item.id, shadowTex, {
+          showBubbleSprite: false,
+          castShadow: slotIdx < 40,
+        });
+        rig.hitMesh.userData = {
+          zone: 'crowd',
+          crowdIndex: slotIdx,
+          dilemmaId: item.id,
+        };
+        rig.root.scale.setScalar(slot.scale);
+
+        if (!allowWalkIn) {
+          rig.root.position.set(slot.x, 0, slot.z);
+          rig.root.rotation.y = slot.yawBias;
+          rig.root.visible = slot.x <= currentMaxRightX;
+          scene.add(rig.root);
+          crowdRigs[slotIdx] = rig;
+        } else {
+          const startX = origin ? origin.x : Math.max(currentMaxRightX + 0.8, 7.65 - slot.z * 0.42);
+          const startZ = origin
+            ? origin.z
+            : THREE.MathUtils.clamp(slot.z + ((slotIdx % 3) - 1) * 0.18, -1.25, 4.5);
+          rig.root.position.set(startX, 0, startZ);
+          rig.root.visible = true;
+          scene.add(rig.root);
+          crowdRigs[slotIdx] = null;
+
+          let walkOutCurve: THREE.CatmullRomCurve3 | undefined;
+          let walkDuration = 1.55;
+          if (origin) {
+            const distFromGate = Math.hypot(slot.x - 3.75, slot.z + 0.1);
+            const pts: THREE.Vector3[] = [
+              new THREE.Vector3(startX, 0, startZ),
+              new THREE.Vector3(startX + 0.55, 0, THREE.MathUtils.clamp(startZ - 0.38, -0.78, 0.25)),
+              new THREE.Vector3(-2.55, 0, -0.68),
+              new THREE.Vector3(0.25, 0, -0.52),
+              new THREE.Vector3(SECURITY_GATE_POS.x, 0, SECURITY_GATE_POS.z),
+            ];
+            if (distFromGate > 0.65) {
+              pts.push(new THREE.Vector3(3.75, 0, -0.1));
+            }
+            pts.push(new THREE.Vector3(slot.x, 0, slot.z));
+            walkOutCurve = new THREE.CatmullRomCurve3(pts, false, 'centripetal', 0.5);
+            walkDuration = Math.min(2.15, 1.55 + distFromGate * 0.09);
+            walkOutCurve.getPoint(0.04, _curveAhead);
+            rig.root.rotation.y = Math.atan2(_curveAhead.z - startZ, -(_curveAhead.x - startX));
+          } else {
+            rig.root.rotation.y = Math.atan2(slot.z - startZ, -(slot.x - startX));
+          }
+
+          incomingCrowdVisitors.push({
+            crowdIndex: slotIdx,
+            rig,
+            startX,
+            startZ,
+            targetX: slot.x,
+            targetZ: slot.z,
+            targetScale: slot.scale,
+            targetYaw: slot.yawBias,
+            elapsed: 0,
+            duration: walkDuration,
+            curve: walkOutCurve,
+          });
+        }
+        changed = true;
+      }
+
+      if (changed) {
+        rebuildInteractables();
+      }
+    }
+
+    syncOutsideCrowd(stateRef.current.outsideQueue, false);
+    lastOutsideKey = stateRef.current.outsideQueue.map((d) => d.id).join('|');
 
     let lastHandledCursor = stateRef.current.scrollCursor;
     let lastHandledVoteSeq = stateRef.current.lastVoteEvent?.seq ?? 0;
@@ -428,12 +713,11 @@ export function DeskQueueScene({
     function getOrCreateQueueVisitor(
       dilemmaId: string,
       spawnX: number,
-      spawnZ: number,
-      seedKeyOverride?: string
+      spawnZ: number
     ): VisitorRig {
       let rig = queueVisitors.get(dilemmaId);
       if (!rig) {
-        rig = createVisitorRig(seedKeyOverride ?? dilemmaId, shadowTex, {
+        rig = createVisitorRig(dilemmaId, shadowTex, {
           showBubbleSprite: false,
         });
         rig.root.position.set(spawnX, 0, spawnZ);
@@ -449,16 +733,15 @@ export function DeskQueueScene({
     }
 
     function syncQueueInitial() {
-      const { dilemmas: list, scrollCursor: cursor } = stateRef.current;
-      if (list.length === 0) {
+      const { officeQueue: office, dilemmas: fullList } = stateRef.current;
+      if (office.length === 0) {
         rebuildInteractables();
         return;
       }
-      const count = Math.min(LEFT_QUEUE_COUNT, list.length);
       queueSlotInfo.clear();
-      for (let slot = 0; slot < count; slot++) {
-        const idx = wrapIndex(cursor + slot, list.length);
-        const item = list[idx];
+      for (let slot = 0; slot < Math.min(LEFT_QUEUE_COUNT, office.length); slot++) {
+        const item = office[slot];
+        const idxInFull = fullList.findIndex((d) => d.id === item.id);
         const wp = LEFT_QUEUE_WAYPOINTS[slot];
         const rig = getOrCreateQueueVisitor(item.id, wp.x, wp.z);
         rig.root.position.set(wp.x, 0, wp.z);
@@ -469,7 +752,7 @@ export function DeskQueueScene({
 
         queueSlotInfo.set(item.id, {
           slotOffset: slot,
-          dilemmaIndex: idx,
+          dilemmaIndex: idxInFull >= 0 ? idxInFull : slot,
           question: item.question,
         });
         if (rig.bubbleSprite) rig.bubbleSprite.visible = false;
@@ -492,9 +775,8 @@ export function DeskQueueScene({
       rig: VisitorRig,
       zone: 'queue' | 'crowd'
     ): { screenX: number; screenY: number } {
-      const rect = renderer.domElement.getBoundingClientRect();
-      const w = rect.width || container?.clientWidth || 1440;
-      const h = rect.height || container?.clientHeight || 900;
+      const w = cachedViewportW;
+      const h = cachedViewportH;
       headProjPos.set(
         rig.root.position.x,
         rig.root.position.y + 1.72 * rig.root.scale.y,
@@ -526,13 +808,10 @@ export function DeskQueueScene({
 
       if (data.zone === 'crowd' && typeof data.crowdIndex === 'number') {
         const rig = crowdRigs[data.crowdIndex];
-        if (!rig || !rig.root.visible) return null;
-        const boundId = crowdDilemmaIds[data.crowdIndex];
-        let dilemmaIndex = list.findIndex((d) => d.id === boundId);
-        if (dilemmaIndex === -1) {
-          dilemmaIndex = data.crowdIndex % list.length;
-        }
-        const item = list[dilemmaIndex];
+        const boundId = outsideIdBySlot[data.crowdIndex];
+        if (!rig || !rig.root.visible || !boundId) return null;
+        const item = stateRef.current.outsideQueue.find((d) => d.id === boundId);
+        if (!item) return null;
         const { screenX, screenY } = getHoveredHeadProjection(rig, 'crowd');
         return {
           zone: 'crowd',
@@ -578,6 +857,27 @@ export function DeskQueueScene({
 
       updatePointerFromEvent(e);
       raycaster.setFromCamera(pointer, camera);
+
+      // Check framed office certificates first so hovering switches cursor to zoom-in magnifying glass
+      const certHits = raycaster.intersectObjects(certificateHitMeshes, false);
+      if (certHits.length > 0) {
+        const variant = certHits[0].object.userData.certificateVariant as CertificateVariant | undefined;
+        if (variant) {
+          hoveredCertificate = variant;
+          if (hoveredTarget !== null) {
+            hoveredTarget = null;
+            setHoveredPerson(null);
+          }
+          renderer.domElement.style.cursor = 'zoom-in';
+          needsPausedRender = true;
+          return;
+        }
+      }
+      if (hoveredCertificate !== null) {
+        hoveredCertificate = null;
+        needsPausedRender = true;
+      }
+
       const hits = raycaster.intersectObjects(interactables, false);
 
       if (hits.length > 0) {
@@ -606,21 +906,39 @@ export function DeskQueueScene({
         setHoveredPerson(null);
         renderer.domElement.style.cursor = 'default';
         needsPausedRender = true;
+      } else {
+        renderer.domElement.style.cursor = 'default';
       }
     };
 
     const handlePointerLeave = () => {
+      if (hoveredCertificate !== null) {
+        hoveredCertificate = null;
+        needsPausedRender = true;
+      }
       if (hoveredTarget !== null) {
         hoveredTarget = null;
         setHoveredPerson(null);
-        renderer.domElement.style.cursor = 'default';
         needsPausedRender = true;
       }
+      renderer.domElement.style.cursor = 'default';
     };
 
     const handleClick = (e: MouseEvent) => {
       updatePointerFromEvent(e);
       raycaster.setFromCamera(pointer, camera);
+
+      const certHits = raycaster.intersectObjects(certificateHitMeshes, false);
+      if (certHits.length > 0) {
+        const variant = certHits[0].object.userData.certificateVariant as CertificateVariant | undefined;
+        if (variant) {
+          hoveredCertificate = null;
+          needsPausedRender = true;
+          stateRef.current.onSelectCertificate(variant);
+          return;
+        }
+      }
+
       const hits = raycaster.intersectObjects(interactables, false);
       if (hits.length === 0) return;
 
@@ -634,9 +952,9 @@ export function DeskQueueScene({
       };
 
       if (data.zone === 'crowd' && typeof data.crowdIndex === 'number') {
-        const boundId = crowdDilemmaIds[data.crowdIndex];
-        const targetItem =
-          list.find((d) => d.id === boundId) ?? list[data.crowdIndex % list.length];
+        const boundId = outsideIdBySlot[data.crowdIndex];
+        if (!boundId) return;
+        const targetItem = stateRef.current.outsideQueue.find((d) => d.id === boundId);
         if (!targetItem) return;
         hoveredTarget = null;
         setHoveredPerson(null);
@@ -648,8 +966,9 @@ export function DeskQueueScene({
       if (data.zone === 'queue' && data.dilemmaId) {
         const info = queueSlotInfo.get(data.dilemmaId);
         if (!info) return;
-        if (info.slotOffset > 0) {
-          stateRef.current.onJumpSteps(info.slotOffset);
+        const stepDelta = info.dilemmaIndex - stateRef.current.activeIndex;
+        if (stepDelta !== 0) {
+          stateRef.current.onJumpSteps(stepDelta);
         } else {
           frontCelebrateTimer = Math.max(frontCelebrateTimer, 0.7);
         }
@@ -664,6 +983,8 @@ export function DeskQueueScene({
       if (!container) return;
       const w = Math.max(container.clientWidth, 320);
       const h = Math.max(container.clientHeight, 320);
+      cachedViewportW = w;
+      cachedViewportH = h;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h, false);
@@ -671,9 +992,11 @@ export function DeskQueueScene({
       currentMaxRightX = getMaxVisibleRightX(camera.aspect);
       let visibilityChanged = false;
       for (let c = 0; c < crowdRigs.length; c++) {
+        const rig = crowdRigs[c];
+        if (!rig || !outsideIdBySlot[c]) continue;
         const shouldShow = RIGHT_CROWD_SLOTS[c].x <= currentMaxRightX;
-        if (crowdRigs[c].root.visible !== shouldShow) {
-          crowdRigs[c].root.visible = shouldShow;
+        if (rig.root.visible !== shouldShow) {
+          rig.root.visible = shouldShow;
           visibilityChanged = true;
         }
       }
@@ -718,71 +1041,9 @@ export function DeskQueueScene({
       frameId = window.setTimeout(poll, 5);
     }
 
-    function spawnIncomingCrowdReplacement(crowdIndex: number, leftDilemmaId: string) {
-      const slot = RIGHT_CROWD_SLOTS[crowdIndex];
-      if (!slot) return;
-      const list = stateRef.current.dilemmas;
-
-      // Cancel any prior incoming walker heading to the same spot
-      for (let i = incomingCrowdVisitors.length - 1; i >= 0; i--) {
-        if (incomingCrowdVisitors[i].crowdIndex === crowdIndex) {
-          scene.remove(incomingCrowdVisitors[i].rig.root);
-          disposeVisitorRig(incomingCrowdVisitors[i].rig);
-          incomingCrowdVisitors.splice(i, 1);
-        }
-      }
-
-      // Bind a fresh outside dilemma (strictly not in the 4-person left queue or the traveler)
-      if (list.length > 0) {
-        const leftIds = getLeftQueueIds(list, stateRef.current.scrollCursor, LEFT_QUEUE_COUNT);
-        const usedIds = new Set(crowdDilemmaIds);
-        for (let attempt = 0; attempt < list.length; attempt++) {
-          nextReplacementOffset = (nextReplacementOffset + 1) % list.length;
-          const candidate = list[nextReplacementOffset];
-          if (
-            candidate.id !== leftDilemmaId &&
-            !leftIds.has(candidate.id) &&
-            !usedIds.has(candidate.id)
-          ) {
-            crowdDilemmaIds[crowdIndex] = candidate.id;
-            break;
-          }
-          if (attempt === list.length - 1) {
-            crowdDilemmaIds[crowdIndex] = candidate.id;
-          }
-        }
-      }
-
-      crowdGeneration[crowdIndex] += 1;
-      const newRig = createVisitorRig(
-        `crowd-member-${crowdIndex}-g${crowdGeneration[crowdIndex]}`,
-        shadowTex,
-        { showBubbleSprite: false, castShadow: crowdIndex < 40 }
-      );
-      const startX = Math.max(currentMaxRightX + 0.8, 7.65 - slot.z * 0.42);
-      const startZ = THREE.MathUtils.clamp(slot.z + ((crowdIndex % 3) - 1) * 0.18, -1.25, 4.5);
-      newRig.root.position.set(startX, 0, startZ);
-      newRig.root.scale.setScalar(slot.scale);
-      newRig.root.visible = slot.x <= currentMaxRightX;
-      newRig.root.rotation.y = Math.atan2(slot.z - startZ, -(slot.x - startX));
-      scene.add(newRig.root);
-
-      incomingCrowdVisitors.push({
-        crowdIndex,
-        rig: newRig,
-        startX,
-        startZ,
-        targetX: slot.x,
-        targetZ: slot.z,
-        targetScale: slot.scale,
-        targetYaw: slot.yawBias,
-        elapsed: 0,
-        duration: 1.65,
-      });
-    }
-
     function launchCrowdTraveler(dilemmaId: string, crowdIndex: number) {
-      const crowdSlot = RIGHT_CROWD_SLOTS[crowdIndex];
+      const slotIdx = outsideSlotById.get(dilemmaId) ?? crowdIndex;
+      const crowdSlot = RIGHT_CROWD_SLOTS[slotIdx];
       if (!crowdSlot) return;
 
       // Finish/remove any in-flight traveler cleanly
@@ -792,7 +1053,7 @@ export function DeskQueueScene({
         travelingVisitor = null;
       }
 
-      // If this dilemma was already sitting in the left queue, remove its old slot rig first
+      // Remove any existing queue rig for this same dilemma so we never duplicate a person
       const existingQueueRig = queueVisitors.get(dilemmaId);
       if (existingQueueRig) {
         if (existingQueueRig.bubbleSprite) existingQueueRig.bubbleSprite.visible = false;
@@ -801,56 +1062,26 @@ export function DeskQueueScene({
         queueVisitors.delete(dilemmaId);
       }
 
-      // Immediately turn the outgoing 4th queue member around and send them off on click (no walking in place)
-      if (stateRef.current.dilemmas.length > LEFT_QUEUE_COUNT) {
-        for (const [qId, qInfo] of queueSlotInfo.entries()) {
-          if (qInfo.slotOffset === LEFT_QUEUE_COUNT - 1 && qId !== dilemmaId) {
-            const fourthRig = queueVisitors.get(qId);
-            if (fourthRig) {
-              if (fourthRig.bubbleSprite) fourthRig.bubbleSprite.visible = false;
-              queueWalkIns.delete(qId);
-              queueVisitors.delete(qId);
-              const pos0 = fourthRig.root.position.clone();
-              const turnOutCurve = new THREE.CatmullRomCurve3(
-                [
-                  pos0,
-                  new THREE.Vector3(pos0.x + 0.65, 0, pos0.z - 0.14),
-                  new THREE.Vector3(-2.35, 0, pos0.z * 0.55),
-                  new THREE.Vector3(-0.75, 0, 0.35),
-                ],
-                false,
-                'centripetal',
-                0.5
-              );
-              departingVisitors.push({
-                rig: fourthRig,
-                elapsed: 0,
-                duration: 1.25,
-                celebrating: false,
-                exitCurve: turnOutCurve,
-              });
-            }
-            break;
-          }
-        }
+      // Vacate their outside spot without spawning any fake replacement stranger
+      outsideSlotById.delete(dilemmaId);
+      if (outsideIdBySlot[slotIdx] === dilemmaId) {
+        outsideIdBySlot[slotIdx] = null;
       }
-
-      const activeGen = crowdGeneration[crowdIndex];
-      const seedKey =
-        activeGen === 0
-          ? `crowd-member-${crowdIndex}`
-          : `crowd-member-${crowdIndex}-g${activeGen}`;
-
-      // Hide the old spot briefly while the replacement walks in from the far right edge
-      if (crowdRigs[crowdIndex]) {
-        crowdRigs[crowdIndex].root.visible = false;
+      removeIncomingForSlot(slotIdx);
+      const oldCrowdRig = crowdRigs[slotIdx];
+      const liveStartX = oldCrowdRig ? oldCrowdRig.root.position.x : crowdSlot.x;
+      const liveStartZ = oldCrowdRig ? oldCrowdRig.root.position.z : crowdSlot.z;
+      if (oldCrowdRig) {
+        scene.remove(oldCrowdRig.root);
+        disposeVisitorRig(oldCrowdRig);
+        crowdRigs[slotIdx] = null;
       }
       rebuildInteractables();
 
-      const walkerRig = createVisitorRig(seedKey, shadowTex, {
+      const walkerRig = createVisitorRig(dilemmaId, shadowTex, {
         showBubbleSprite: false,
       });
-      walkerRig.root.position.set(crowdSlot.x, 0, crowdSlot.z);
+      walkerRig.root.position.set(liveStartX, 0, liveStartZ);
       walkerRig.root.scale.setScalar(crowdSlot.scale);
       walkerRig.hitMesh.userData = {
         zone: 'queue',
@@ -858,8 +1089,7 @@ export function DeskQueueScene({
       };
       scene.add(walkerRig.root);
 
-      // Weave gently through the right-side crowd -> right security gate -> behind center cards -> left queue front
-      const weavePts = buildCrowdWeavePoints(crowdSlot.x, crowdSlot.z);
+      const weavePts = buildCrowdWeavePoints(liveStartX, liveStartZ);
       const curve = new THREE.CatmullRomCurve3(
         [
           ...weavePts,
@@ -873,22 +1103,25 @@ export function DeskQueueScene({
         'centripetal',
         0.5
       );
+      curve.getPoint(0.04, _curveAhead);
+      walkerRig.root.rotation.y = Math.atan2(
+        _curveAhead.z - liveStartZ,
+        -(_curveAhead.x - liveStartX)
+      );
 
       const crowdDist = Math.hypot(
-        crowdSlot.x - SECURITY_GATE_POS.x,
-        crowdSlot.z - SECURITY_GATE_POS.z
+        liveStartX - SECURITY_GATE_POS.x,
+        liveStartZ - SECURITY_GATE_POS.z
       );
       travelingVisitor = {
         dilemmaId,
-        crowdIndex,
+        crowdIndex: slotIdx,
         rig: walkerRig,
         curve,
         elapsed: 0,
-        duration: Math.min(3.25, 2.0 + crowdDist * 0.14),
+        duration: Math.min(1.85, 1.35 + crowdDist * 0.08),
+        notifiedReady: false,
       };
-
-      // Immediately summon a brand new character from the far right viewport edge into the vacated spot
-      spawnIncomingCrowdReplacement(crowdIndex, dilemmaId);
     }
 
     function buildCrowdWeavePoints(startX: number, startZ: number): THREE.Vector3[] {
@@ -916,56 +1149,24 @@ export function DeskQueueScene({
       return pts;
     }
 
-    function pickCrowdEntrantSlot(
-      dilemmaId: string,
-      previousCrowdIds: readonly string[]
-    ): { crowdIndex: number; startX: number; startZ: number; seedKey: string } {
-      const matchedVisible: number[] = [];
-      const anyVisible: number[] = [];
-      for (let c = 0; c < crowdRigs.length; c++) {
-        if (crowdRigs[c]?.root.visible && RIGHT_CROWD_SLOTS[c].x <= currentMaxRightX) {
-          anyVisible.push(c);
-          if (previousCrowdIds[c] === dilemmaId) {
-            matchedVisible.push(c);
-          }
-        }
-      }
-      const pool = matchedVisible.length > 0 ? matchedVisible : anyVisible;
-      if (pool.length === 0) {
-        return {
-          crowdIndex: -1,
-          startX: 3.48,
-          startZ: 0.04,
-          seedKey: dilemmaId,
-        };
-      }
-      const picked = pool[Math.floor(Math.random() * pool.length)];
-      const slot = RIGHT_CROWD_SLOTS[picked];
-      const gen = crowdGeneration[picked];
-      const seedKey =
-        gen === 0 ? `crowd-member-${picked}` : `crowd-member-${picked}-g${gen}`;
-
-      crowdRigs[picked].root.visible = false;
-      rebuildInteractables();
-      spawnIncomingCrowdReplacement(picked, dilemmaId);
-
-      return {
-        crowdIndex: picked,
-        startX: slot.x + crowdJostles[picked].x,
-        startZ: slot.z + crowdJostles[picked].z,
-        seedKey,
-      };
-    }
-
     function settleAllActiveMotionsForPause() {
       for (let i = incomingCrowdVisitors.length - 1; i >= 0; i--) {
         const inc = incomingCrowdVisitors[i];
-        scene.remove(inc.rig.root);
-        disposeVisitorRig(inc.rig);
         const slot = RIGHT_CROWD_SLOTS[inc.crowdIndex];
-        if (crowdRigs[inc.crowdIndex] && slot) {
-          crowdRigs[inc.crowdIndex].root.position.set(slot.x, 0, slot.z);
-          crowdRigs[inc.crowdIndex].root.visible = slot.x <= currentMaxRightX;
+        if (slot && outsideIdBySlot[inc.crowdIndex]) {
+          inc.rig.root.position.set(slot.x, 0, slot.z);
+          inc.rig.root.scale.setScalar(slot.scale);
+          inc.rig.root.rotation.y = slot.yawBias;
+          inc.rig.root.visible = slot.x <= currentMaxRightX;
+          inc.rig.leftLegPivot.rotation.z = 0;
+          inc.rig.rightLegPivot.rotation.z = 0;
+          inc.rig.leftArmPivot.rotation.z = 0;
+          inc.rig.rightArmPivot.rotation.z = 0;
+          inc.rig.bodyGroup.position.y = 0;
+          crowdRigs[inc.crowdIndex] = inc.rig;
+        } else {
+          scene.remove(inc.rig.root);
+          disposeVisitorRig(inc.rig);
         }
       }
       incomingCrowdVisitors.length = 0;
@@ -983,6 +1184,8 @@ export function DeskQueueScene({
       }
       departingVisitors.length = 0;
       queueWalkIns.clear();
+      syncOutsideCrowd(stateRef.current.outsideQueue, false);
+      rebuildInteractables();
 
       for (let c = 0; c < crowdJostles.length; c++) {
         crowdJostles[c].x = 0;
@@ -1007,13 +1210,39 @@ export function DeskQueueScene({
 
       const {
         dilemmas: list,
+        officeQueue: targetOfficeQueue,
+        outsideQueue: targetOutsideQueue,
         scrollCursor: cursor,
         isWheelSpinning: spinning,
         animationsPaused: paused,
+        advisorName: curAdvisorName,
+        answeredCount: curAnsweredCount,
+        answeredIds: curAnsweredIds,
         lastVoteEvent: voteEv,
         crowdDeliveryEvent: deliveryEv,
         cameraPitchDeg: targetPitchDeg,
       } = stateRef.current;
+
+      const listRefChanged = list !== cachedListRef;
+      if (listRefChanged) cachedListRef = list;
+
+      if (targetOfficeQueue !== cachedOfficeRef) {
+        cachedOfficeRef = targetOfficeQueue;
+        cachedOfficeKey = targetOfficeQueue.map((d) => d.id).join('|');
+      }
+      if (targetOutsideQueue !== cachedOutsideRef) {
+        cachedOutsideRef = targetOutsideQueue;
+        cachedOutsideKey = targetOutsideQueue.map((d) => d.id).join('|');
+        cachedOutsideIdSet = new Set(targetOutsideQueue.map((d) => d.id));
+      }
+      if (curAnsweredIds !== cachedAnsweredRef) {
+        cachedAnsweredRef = curAnsweredIds;
+        cachedAnsweredIdSet = new Set(curAnsweredIds);
+      }
+
+      const officeKey = cachedOfficeKey;
+      const outsideKey = cachedOutsideKey;
+      const officeChanged = officeKey !== lastOfficeKey;
 
       const pitchRad = THREE.MathUtils.degToRad(targetPitchDeg);
       const desiredCamY = cameraTarget.y + cameraRadius * Math.sin(pitchRad);
@@ -1022,12 +1251,9 @@ export function DeskQueueScene({
         Math.abs(camera.position.y - desiredCamY) > 0.002 ||
         Math.abs(camera.position.z - desiredCamZ) > 0.002;
 
-      const hoveredKey = hoveredTarget
-        ? hoveredTarget.zone === 'crowd'
-          ? `c${hoveredTarget.crowdIndex}`
-          : `q${hoveredTarget.dilemmaId}`
-        : 'none';
-      const pausedSnap = `${cursor}:${list.length}:${spinning}:${targetPitchDeg.toFixed(2)}:${deliveryEv?.seq ?? 0}:${voteEv?.seq ?? 0}:${hoveredKey}:${lastFrontBubbleKey}`;
+      const pausedSnap = paused
+        ? `${cursor}:${list.length}:${officeKey}:${outsideKey}:${spinning}:${targetPitchDeg.toFixed(2)}:${curAdvisorName}:${curAnsweredCount}:${stateRef.current.consultantEntranceMode}:${hoveredCertificate ?? 'none'}:${deliveryEv?.seq ?? 0}:${voteEv?.seq ?? 0}:${hoveredTarget ? (hoveredTarget.zone === 'crowd' ? `c${hoveredTarget.crowdIndex}` : `q${hoveredTarget.dilemmaId}`) : 'none'}:${lastFrontBubbleKey}`
+        : '';
 
       if (!paused) {
         animElapsedSec += delta;
@@ -1054,6 +1280,10 @@ export function DeskQueueScene({
 
       const elapsedSec = animElapsedSec;
 
+      // Sync personalized desk nameplate & framed wall certificates (cheap no-op unless changed)
+      deskNameplate.update(curAdvisorName);
+      officeCertificates.update(curAdvisorName, curAnsweredCount);
+
       // Apply live user-adjusted camera pitch angle smoothly around focal target
       if (camMoving) {
         camera.position.y = THREE.MathUtils.damp(camera.position.y, desiredCamY, 12, delta);
@@ -1061,20 +1291,31 @@ export function DeskQueueScene({
         camera.lookAt(cameraTarget);
       }
 
-      // Snapshot previous crowd dilemma mapping before sync so newly entering queue visitors emerge from their real crowd spot
-      let crowdIdsBeforeSync = crowdDilemmaIds;
-      if (!spinning && list.length > 0) {
-        const queueKey = `${cursor}:${list.length}:${list[wrapIndex(cursor, list.length)]?.id ?? ''}`;
-        if (queueKey !== lastSyncedQueueKey) {
-          crowdIdsBeforeSync = [...crowdDilemmaIds];
-          lastSyncedQueueKey = queueKey;
-          crowdDilemmaIds = syncCrowdSlotDilemmaIds(
-            list,
-            cursor,
-            crowdDilemmaIds,
-            RIGHT_CROWD_SLOTS.length,
-            LEFT_QUEUE_COUNT
-          );
+      const dampAngle = (current: number, target: number, lambda: number, dt: number): number => {
+        const diff = Math.atan2(Math.sin(target - current), Math.cos(target - current));
+        return THREE.MathUtils.damp(current, current + diff, lambda, dt);
+      };
+
+      // Snapshot real outside positions (including live mid-walk positions) only when office composition changes
+      // so anyone moving into the office walks smoothly from where they actually are without per-frame Map churn
+      _previousOutsidePos.clear();
+      if (!paused && !spinning && (officeChanged || cursor !== lastHandledCursor)) {
+        for (const [id, slotIdx] of outsideSlotById.entries()) {
+          const inFlight = incomingCrowdVisitors.find((inc) => inc.crowdIndex === slotIdx);
+          if (inFlight) {
+            _previousOutsidePos.set(id, {
+              x: inFlight.rig.root.position.x,
+              z: inFlight.rig.root.position.z,
+            });
+            continue;
+          }
+          const slot = RIGHT_CROWD_SLOTS[slotIdx];
+          if (slot) {
+            _previousOutsidePos.set(id, {
+              x: slot.x + crowdJostles[slotIdx].x,
+              z: slot.z + crowdJostles[slotIdx].z,
+            });
+          }
         }
       }
 
@@ -1086,81 +1327,135 @@ export function DeskQueueScene({
         }
       }
 
-      // 1. Advance incoming crowd newcomers walking from far right screen boundary into the crowd
+      const remapCrossCenterT = (rawT: number): number => {
+        if (rawT <= 0.38) return (rawT / 0.38) * 0.28;
+        if (rawT <= 0.62) return 0.28 + ((rawT - 0.38) / 0.24) * 0.44;
+        return 0.72 + ((rawT - 0.62) / 0.38) * 0.28;
+      };
+
+      // 1. Advance incoming real outside visitors walking along curved doorway/gate path or right-edge arrival
       for (let i = incomingCrowdVisitors.length - 1; i >= 0; i--) {
         const inc = incomingCrowdVisitors[i];
         inc.elapsed += delta;
         const rawT = Math.min(1, inc.elapsed / inc.duration);
-        const easedT =
-          rawT < 0.8
-            ? (rawT / 0.8) * 0.88
-            : 0.88 + 0.12 * Math.sin(((rawT - 0.8) / 0.2) * (Math.PI / 2));
 
-        inc.rig.root.position.x = THREE.MathUtils.lerp(inc.startX, inc.targetX, easedT);
-        inc.rig.root.position.z = THREE.MathUtils.lerp(inc.startZ, inc.targetZ, easedT);
+        if (inc.curve) {
+          const u = remapCrossCenterT(rawT);
+          inc.curve.getPoint(u, _curvePos);
+          inc.curve.getPoint(Math.min(1, u + 0.035), _curveAhead);
+          inc.rig.root.position.copy(_curvePos);
+          const cdx = _curveAhead.x - _curvePos.x;
+          const cdz = _curveAhead.z - _curvePos.z;
+          if (Math.hypot(cdx, cdz) > 0.001) {
+            inc.rig.root.rotation.y = dampAngle(
+              inc.rig.root.rotation.y,
+              Math.atan2(cdz, -cdx),
+              7.5,
+              delta
+            );
+          }
+          // Scale gently from office scale (1.0) down to crowd slot scale as they walk outside
+          inc.rig.root.scale.setScalar(THREE.MathUtils.lerp(1.0, inc.targetScale, rawT));
+        } else {
+          const easedT =
+            rawT < 0.8
+              ? (rawT / 0.8) * 0.88
+              : 0.88 + 0.12 * Math.sin(((rawT - 0.8) / 0.2) * (Math.PI / 2));
+          inc.rig.root.position.x = THREE.MathUtils.lerp(inc.startX, inc.targetX, easedT);
+          inc.rig.root.position.z = THREE.MathUtils.lerp(inc.startZ, inc.targetZ, easedT);
+          const sdx = inc.targetX - inc.rig.root.position.x;
+          const sdz = inc.targetZ - inc.rig.root.position.z;
+          if (Math.hypot(sdx, sdz) > 0.04) {
+            inc.rig.root.rotation.y = dampAngle(
+              inc.rig.root.rotation.y,
+              Math.atan2(sdz, -sdx),
+              6.5,
+              delta
+            );
+          }
+        }
 
         const walkCycle = elapsedSec * 7.2 + inc.crowdIndex * 0.7;
-        inc.rig.leftLegPivot.rotation.z = Math.sin(walkCycle) * 0.4;
-        inc.rig.rightLegPivot.rotation.z = -Math.sin(walkCycle) * 0.4;
+        inc.rig.leftLegPivot.rotation.z = Math.sin(walkCycle) * 0.42;
+        inc.rig.rightLegPivot.rotation.z = -Math.sin(walkCycle) * 0.42;
         inc.rig.leftArmPivot.rotation.z = -Math.sin(walkCycle) * 0.28;
         inc.rig.rightArmPivot.rotation.z = Math.sin(walkCycle) * 0.28;
         inc.rig.bodyGroup.position.y = Math.abs(Math.sin(walkCycle)) * 0.032;
 
         if (rawT >= 1) {
-          // Settle seamlessly into crowdRigs[inc.crowdIndex]
-          const oldRig = crowdRigs[inc.crowdIndex];
-          if (oldRig) {
-            scene.remove(oldRig.root);
-            disposeVisitorRig(oldRig);
+          const occupantId = outsideIdBySlot[inc.crowdIndex];
+          if (!occupantId) {
+            scene.remove(inc.rig.root);
+            disposeVisitorRig(inc.rig);
+          } else {
+            const oldRig = crowdRigs[inc.crowdIndex];
+            if (oldRig) {
+              scene.remove(oldRig.root);
+              disposeVisitorRig(oldRig);
+            }
+            inc.rig.root.position.set(inc.targetX, 0, inc.targetZ);
+            inc.rig.root.scale.setScalar(inc.targetScale);
+            inc.rig.root.rotation.y = inc.targetYaw;
+            inc.rig.root.visible = RIGHT_CROWD_SLOTS[inc.crowdIndex].x <= currentMaxRightX;
+            inc.rig.leftLegPivot.rotation.z = 0;
+            inc.rig.rightLegPivot.rotation.z = 0;
+            inc.rig.leftArmPivot.rotation.z = 0;
+            inc.rig.rightArmPivot.rotation.z = 0;
+            inc.rig.bodyGroup.position.y = 0;
+            inc.rig.hitMesh.userData = {
+              zone: 'crowd',
+              crowdIndex: inc.crowdIndex,
+              dilemmaId: occupantId,
+            };
+            crowdRigs[inc.crowdIndex] = inc.rig;
           }
-          inc.rig.root.position.set(inc.targetX, 0, inc.targetZ);
-          inc.rig.root.scale.setScalar(inc.targetScale);
-          inc.rig.root.visible = RIGHT_CROWD_SLOTS[inc.crowdIndex].x <= currentMaxRightX;
-          inc.rig.leftLegPivot.rotation.z = 0;
-          inc.rig.rightLegPivot.rotation.z = 0;
-          inc.rig.hitMesh.userData = {
-            zone: 'crowd',
-            crowdIndex: inc.crowdIndex,
-          };
-          crowdRigs[inc.crowdIndex] = inc.rig;
           incomingCrowdVisitors.splice(i, 1);
-          rebuildInteractables();
+          interactablesDirty = true;
         }
       }
 
       // 2. Advance active traveling crowd visitor along the calm left-around-the-queue path
       if (travelingVisitor) {
         travelingVisitor.elapsed += delta;
-        const t = Math.min(1, travelingVisitor.elapsed / travelingVisitor.duration);
-        const pos = travelingVisitor.curve.getPoint(t);
-        const lookAhead = travelingVisitor.curve.getPoint(Math.min(1, t + 0.03));
+        const rawT = Math.min(1, travelingVisitor.elapsed / travelingVisitor.duration);
+        const u = remapCrossCenterT(rawT);
+        travelingVisitor.curve.getPoint(u, _curvePos);
+        travelingVisitor.curve.getPoint(Math.min(1, u + 0.03), _curveAhead);
 
-        travelingVisitor.rig.root.position.copy(pos);
-        const dx = lookAhead.x - pos.x;
-        const dz = lookAhead.z - pos.z;
+        travelingVisitor.rig.root.position.copy(_curvePos);
+        travelingVisitor.rig.root.scale.setScalar(
+          THREE.MathUtils.lerp(travelingVisitor.rig.root.scale.x, 1.0, Math.min(1, delta * 5))
+        );
+        const dx = _curveAhead.x - _curvePos.x;
+        const dz = _curveAhead.z - _curvePos.z;
         if (Math.hypot(dx, dz) > 0.001) {
-          const targetYaw = Math.atan2(dz, -dx);
-          travelingVisitor.rig.root.rotation.y = THREE.MathUtils.damp(
+          travelingVisitor.rig.root.rotation.y = dampAngle(
             travelingVisitor.rig.root.rotation.y,
-            targetYaw,
-            6.5,
+            Math.atan2(dz, -dx),
+            7.2,
             delta
           );
         }
 
-        const walkCycle = elapsedSec * 7.2;
-        travelingVisitor.rig.leftLegPivot.rotation.z = Math.sin(walkCycle) * 0.42;
-        travelingVisitor.rig.rightLegPivot.rotation.z = -Math.sin(walkCycle) * 0.42;
-        travelingVisitor.rig.leftArmPivot.rotation.z = -Math.sin(walkCycle) * 0.28;
-        travelingVisitor.rig.rightArmPivot.rotation.z = -0.35 + Math.sin(walkCycle) * 0.14;
-        travelingVisitor.rig.bodyGroup.position.y = Math.abs(Math.sin(walkCycle)) * 0.035;
+        const walkCycle = elapsedSec * 7.8;
+        travelingVisitor.rig.leftLegPivot.rotation.z = Math.sin(walkCycle) * 0.44;
+        travelingVisitor.rig.rightLegPivot.rotation.z = -Math.sin(walkCycle) * 0.44;
+        travelingVisitor.rig.leftArmPivot.rotation.z = -Math.sin(walkCycle) * 0.30;
+        travelingVisitor.rig.rightArmPivot.rotation.z = -0.35 + Math.sin(walkCycle) * 0.16;
+        travelingVisitor.rig.bodyGroup.position.y = Math.abs(Math.sin(walkCycle)) * 0.038;
 
-        if (t >= 1) {
+        // Flip the active question card right as the clicked visitor steps clearly into the office
+        if (!travelingVisitor.notifiedReady && rawT >= 0.72) {
+          travelingVisitor.notifiedReady = true;
+          stateRef.current.onCrowdTravelerReady?.(travelingVisitor.dilemmaId);
+        }
+
+        if (rawT >= 1) {
           const arrived = travelingVisitor;
           travelingVisitor = null;
           arrived.rig.root.scale.setScalar(1.0);
           queueVisitors.set(arrived.dilemmaId, arrived.rig);
-          rebuildInteractables();
+          interactablesDirty = true;
         }
       }
 
@@ -1172,17 +1467,18 @@ export function DeskQueueScene({
         if (voteEv && voteEv.seq !== lastHandledVoteSeq) {
           lastHandledVoteSeq = voteEv.seq;
         }
-        const desiredIds = new Set<string>();
-        const visibleCount = Math.min(LEFT_QUEUE_COUNT, list.length);
-        queueSlotInfo.clear();
+        _desiredIds.clear();
+        if (officeChanged || listRefChanged) {
+          queueSlotInfo.clear();
+        }
 
-        for (let slot = 0; slot < visibleCount; slot++) {
-          const idx = wrapIndex(cursor + slot, list.length);
-          const item = list[idx];
-          desiredIds.add(item.id);
+        for (let slot = 0; slot < Math.min(LEFT_QUEUE_COUNT, targetOfficeQueue.length); slot++) {
+          const item = targetOfficeQueue[slot];
+          const idxInFull = list.findIndex((d) => d.id === item.id);
+          _desiredIds.add(item.id);
           queueSlotInfo.set(item.id, {
             slotOffset: slot,
-            dilemmaIndex: idx,
+            dilemmaIndex: idxInFull >= 0 ? idxInFull : slot,
             question: item.question,
           });
           const target = LEFT_QUEUE_WAYPOINTS[slot];
@@ -1208,77 +1504,31 @@ export function DeskQueueScene({
         }
 
         for (const [id, rig] of queueVisitors.entries()) {
-          if (!desiredIds.has(id)) {
+          if (!_desiredIds.has(id)) {
             if (rig.bubbleSprite) rig.bubbleSprite.visible = false;
             queueWalkIns.delete(id);
             queueVisitors.delete(id);
             scene.remove(rig.root);
             disposeVisitorRig(rig);
-            rebuildInteractables();
+            interactablesDirty = true;
           }
         }
+        lastOfficeKey = officeKey;
       } else if (!spinning) {
         let isRapidScroll = false;
-        if (cursor !== lastHandledCursor && list.length > 0) {
+        if (cursor !== lastHandledCursor || officeChanged) {
           const stepMagnitude = Math.abs(cursor - lastHandledCursor);
           const msSincePrevStep = now - lastScrollStepMs;
           lastScrollStepMs = now;
           isRapidScroll =
             stepMagnitude > 1 || msSincePrevStep < 460 || queueWalkIns.size >= 1;
-
-          const prevFrontIdx = wrapIndex(lastHandledCursor, list.length);
-          const prevFrontItem = list[prevFrontIdx];
-          const stepForward = cursor > lastHandledCursor;
-
-          if (prevFrontItem && queueVisitors.has(prevFrontItem.id)) {
-            const exiting = queueVisitors.get(prevFrontItem.id)!;
-            const newVisibleIds = new Set<string>();
-            const count = Math.min(LEFT_QUEUE_COUNT, list.length);
-            for (let s = 0; s < count; s++) {
-              newVisibleIds.add(list[wrapIndex(cursor + s, list.length)].id);
-            }
-
-            if (!newVisibleIds.has(prevFrontItem.id)) {
-              const isServedCelebrate = frontCelebrateTimer > 0 && stepForward;
-              if (exiting.bubbleSprite) exiting.bubbleSprite.visible = false;
-              queueVisitors.delete(prevFrontItem.id);
-              rebuildInteractables();
-              if (isRapidScroll && departingVisitors.length >= 2) {
-                const oldest = departingVisitors.shift();
-                if (oldest) {
-                  scene.remove(oldest.rig.root);
-                  disposeVisitorRig(oldest.rig);
-                }
-              }
-              const exitCurve = isServedCelebrate
-                ? new THREE.CatmullRomCurve3(
-                    [
-                      exiting.root.position.clone(),
-                      new THREE.Vector3(-5.35, 0, 0.92),
-                      new THREE.Vector3(-6.85, 0, 1.08),
-                      new THREE.Vector3(-8.65, 0, 1.18),
-                    ],
-                    false,
-                    'centripetal',
-                    0.5
-                  )
-                : undefined;
-              departingVisitors.push({
-                rig: exiting,
-                elapsed: 0,
-                duration: isServedCelebrate ? 2.15 : isRapidScroll ? 1.05 : 1.7,
-                celebrating: isServedCelebrate,
-                exitCurve,
-              });
-            }
+          guardOpenTimer = Math.max(guardOpenTimer, 1.85);
+          if (cursor !== lastHandledCursor) {
+            frontCelebrateTimer = 0;
+            frontCelebrateChoice = null;
+            lastHandledCursor = cursor;
           }
-
-          if (!isRapidScroll) {
-            guardOpenTimer = Math.max(guardOpenTimer, 1.45);
-          }
-          frontCelebrateTimer = 0;
-          frontCelebrateChoice = null;
-          lastHandledCursor = cursor;
+          lastOfficeKey = officeKey;
         }
 
         if (voteEv && voteEv.seq !== lastHandledVoteSeq) {
@@ -1291,63 +1541,81 @@ export function DeskQueueScene({
           frontCelebrateTimer = Math.max(0, frontCelebrateTimer - delta);
         }
 
-        const desiredIds = new Set<string>();
-        const visibleCount = Math.min(LEFT_QUEUE_COUNT, list.length);
-        queueSlotInfo.clear();
+        _desiredIds.clear();
+        if (officeChanged || listRefChanged) {
+          queueSlotInfo.clear();
+        }
 
-        for (let slot = 0; slot < visibleCount; slot++) {
-          const idx = wrapIndex(cursor + slot, list.length);
-          const item = list[idx];
-          desiredIds.add(item.id);
-          queueSlotInfo.set(item.id, {
-            slotOffset: slot,
-            dilemmaIndex: idx,
-            question: item.question,
-          });
+        for (let slot = 0; slot < Math.min(LEFT_QUEUE_COUNT, targetOfficeQueue.length); slot++) {
+          const item = targetOfficeQueue[slot];
+          _desiredIds.add(item.id);
+          if (officeChanged || listRefChanged) {
+            const idxInFull = list.findIndex((d) => d.id === item.id);
+            queueSlotInfo.set(item.id, {
+              slotOffset: slot,
+              dilemmaIndex: idxInFull >= 0 ? idxInFull : slot,
+              question: item.question,
+            });
+          }
 
           if (travelingVisitor && travelingVisitor.dilemmaId === item.id) {
             continue;
           }
 
           const alreadyExists = queueVisitors.has(item.id);
-          // During rapid scrolling, avoid tearing people out of the right-side crowd; step calmly from the office threshold instead
-          const entrant =
-            !alreadyExists && !isRapidScroll
-              ? pickCrowdEntrantSlot(item.id, crowdIdsBeforeSync)
-              : null;
+          const originPos = _previousOutsidePos.get(item.id);
           const target = LEFT_QUEUE_WAYPOINTS[slot];
           const rig = getOrCreateQueueVisitor(
             item.id,
-            entrant ? entrant.startX : isRapidScroll ? target.x + 1.25 : 3.35,
-            entrant ? entrant.startZ : isRapidScroll ? target.z - 0.15 : 0.04,
-            entrant?.seedKey
+            originPos ? originPos.x : isRapidScroll ? target.x + 1.25 : 3.35,
+            originPos ? originPos.z : isRapidScroll ? target.z - 0.15 : 0.04
           );
           const prevX = rig.root.position.x;
           const prevZ = rig.root.position.z;
 
-          // New entrant emerges from their random right-crowd spot ONLY during calm scrolling
-          if (!alreadyExists && entrant) {
+          // ALWAYS walk the real visitor smoothly in from their actual outside spot (even during multi-step scrolling!)
+          if (!alreadyExists && originPos) {
             const endPos = new THREE.Vector3(target.x, 0, target.z);
-            const weavePts = buildCrowdWeavePoints(entrant.startX, entrant.startZ);
+            const isAlreadyInsideOffice = originPos.x < 1.0;
+            const entryPts = isAlreadyInsideOffice
+              ? [
+                  new THREE.Vector3(originPos.x, 0, originPos.z),
+                  new THREE.Vector3(
+                    (originPos.x + target.x) * 0.5,
+                    0,
+                    Math.min(originPos.z, target.z) - 0.15
+                  ),
+                  endPos.clone(),
+                ]
+              : [
+                  ...buildCrowdWeavePoints(originPos.x, originPos.z),
+                  new THREE.Vector3(0.25, 0, 0.45),
+                  new THREE.Vector3(-2.45, 0, 0.85),
+                  new THREE.Vector3(-3.05, 0, 1.12),
+                  endPos.clone(),
+                ];
             const entryCurve = new THREE.CatmullRomCurve3(
-              [
-                ...weavePts,
-                new THREE.Vector3(0.2, 0, -0.42),
-                new THREE.Vector3(-2.75, 0, -0.45),
-                endPos.clone(),
-              ],
+              entryPts,
               false,
               'centripetal',
               0.5
             );
-            const crowdDist = Math.hypot(
-              entrant.startX - SECURITY_GATE_POS.x,
-              entrant.startZ - SECURITY_GATE_POS.z
+            entryCurve.getPoint(0.04, _curveAhead);
+            rig.root.rotation.y = Math.atan2(
+              _curveAhead.z - originPos.z,
+              -(_curveAhead.x - originPos.x)
             );
+            const crowdDist = Math.hypot(
+              originPos.x - SECURITY_GATE_POS.x,
+              originPos.z - SECURITY_GATE_POS.z
+            );
+            const duration = isAlreadyInsideOffice
+              ? 0.9
+              : Math.min(2.1, (isRapidScroll ? 1.25 : 1.5) + crowdDist * 0.09);
             queueWalkIns.set(item.id, {
               curve: entryCurve,
               elapsed: 0,
-              duration: Math.min(3.55, 2.25 + crowdDist * 0.16),
+              duration,
               endPos,
             });
           }
@@ -1366,16 +1634,17 @@ export function DeskQueueScene({
               pts[pts.length - 1].copy(activeWalkIn.endPos);
             }
             const t = Math.min(1, activeWalkIn.elapsed / activeWalkIn.duration);
-            const pos = activeWalkIn.curve.getPoint(t);
-            const lookAhead = activeWalkIn.curve.getPoint(Math.min(1, t + 0.04));
-            rig.root.position.copy(pos);
-            const wdx = lookAhead.x - pos.x;
-            const wdz = lookAhead.z - pos.z;
+            const u = activeWalkIn.curve.points.length >= 4 ? remapCrossCenterT(t) : t;
+            activeWalkIn.curve.getPoint(u, _curvePos);
+            activeWalkIn.curve.getPoint(Math.min(1, u + 0.04), _curveAhead);
+            rig.root.position.copy(_curvePos);
+            const wdx = _curveAhead.x - _curvePos.x;
+            const wdz = _curveAhead.z - _curvePos.z;
             if (Math.hypot(wdx, wdz) > 0.001) {
-              rig.root.rotation.y = THREE.MathUtils.damp(
+              rig.root.rotation.y = dampAngle(
                 rig.root.rotation.y,
                 Math.atan2(wdz, -wdx),
-                7.0,
+                7.5,
                 delta
               );
             }
@@ -1390,8 +1659,12 @@ export function DeskQueueScene({
             const lookTarget = slot === 0 ? DESK_POSITION : LEFT_QUEUE_WAYPOINTS[slot - 1];
             const dx = lookTarget.x - rig.root.position.x;
             const dz = lookTarget.z - rig.root.position.z;
-            const targetYaw = Math.atan2(dz, -dx);
-            rig.root.rotation.y = THREE.MathUtils.damp(rig.root.rotation.y, targetYaw, 4.5, delta);
+            rig.root.rotation.y = dampAngle(
+              rig.root.rotation.y,
+              Math.atan2(dz, -dx),
+              5.2,
+              delta
+            );
 
             const moveDist = Math.hypot(target.x - prevX, target.z - prevZ);
             isWalking = moveDist > 0.04;
@@ -1438,14 +1711,45 @@ export function DeskQueueScene({
           }
         }
 
-        // Anyone pushed off the back of the 4-person queue turns around and walks behind the center card edge
+        // Unified exit routing for anyone leaving officeQueue:
+        // - Answered visitors celebrate walking LEFT off-screen (even when cursor stays 0 after archiving!)
+        // - Unanswered visitors moved to outsideQueue walk visibly RIGHT along the rear lane through the gate
         for (const [id, rig] of queueVisitors.entries()) {
-          if (!desiredIds.has(id)) {
+          if (!_desiredIds.has(id)) {
             if (rig.bubbleSprite) rig.bubbleSprite.visible = false;
             queueWalkIns.delete(id);
             queueVisitors.delete(id);
-            rebuildInteractables();
-            if (isRapidScroll && departingVisitors.length >= 2) {
+            interactablesDirty = true;
+
+            if (cachedAnsweredIdSet.has(id)) {
+              frontCelebrateTimer = 0;
+              frontCelebrateChoice = null;
+              const exitCurve = new THREE.CatmullRomCurve3(
+                [
+                  rig.root.position.clone(),
+                  new THREE.Vector3(-5.35, 0, 0.92),
+                  new THREE.Vector3(-6.85, 0, 1.08),
+                  new THREE.Vector3(-8.65, 0, 1.18),
+                ],
+                false,
+                'centripetal',
+                0.5
+              );
+              departingVisitors.push({
+                rig,
+                elapsed: 0,
+                duration: 2.15,
+                celebrating: true,
+                exitCurve,
+              });
+            } else if (cachedOutsideIdSet.has(id)) {
+              pendingOutsideOrigins.set(id, {
+                x: rig.root.position.x,
+                z: rig.root.position.z,
+              });
+              scene.remove(rig.root);
+              disposeVisitorRig(rig);
+            } else if (isRapidScroll && departingVisitors.length >= 2) {
               scene.remove(rig.root);
               disposeVisitorRig(rig);
             } else {
@@ -1511,6 +1815,12 @@ export function DeskQueueScene({
         }
       }
 
+      // Sync outside plaza strictly to the exact real outsideQueue dilemmas AFTER office exits record pendingOutsideOrigins
+      if (!spinning && outsideKey !== lastOutsideKey) {
+        lastOutsideKey = outsideKey;
+        syncOutsideCrowd(targetOutsideQueue, !paused);
+      }
+
       // 4. Departing visitors: voted visitors walk around the desk and out off the left screen edge;
       // pushed-back tail visitors turn around immediately and walk calmly behind the center card column
       for (let i = departingVisitors.length - 1; i >= 0; i--) {
@@ -1520,17 +1830,16 @@ export function DeskQueueScene({
         const walkCycle = elapsedSec * 6.8;
 
         if (dep.exitCurve) {
-          const pos = dep.exitCurve.getPoint(t);
-          const lookAhead = dep.exitCurve.getPoint(Math.min(1, t + 0.04));
-          dep.rig.root.position.copy(pos);
-          const dx = lookAhead.x - pos.x;
-          const dz = lookAhead.z - pos.z;
+          dep.exitCurve.getPoint(t, _curvePos);
+          dep.exitCurve.getPoint(Math.min(1, t + 0.04), _curveAhead);
+          dep.rig.root.position.copy(_curvePos);
+          const dx = _curveAhead.x - _curvePos.x;
+          const dz = _curveAhead.z - _curvePos.z;
           if (Math.hypot(dx, dz) > 0.001) {
-            const targetYaw = Math.atan2(dz, -dx);
-            dep.rig.root.rotation.y = THREE.MathUtils.damp(
+            dep.rig.root.rotation.y = dampAngle(
               dep.rig.root.rotation.y,
-              targetYaw,
-              dep.celebrating ? 6.5 : 16.0,
+              Math.atan2(dz, -dx),
+              dep.celebrating ? 6.5 : 14.0,
               delta
             );
           }
@@ -1581,13 +1890,22 @@ export function DeskQueueScene({
       let walkInAtGate = false;
       for (const [wId] of queueWalkIns.entries()) {
         const wRig = queueVisitors.get(wId);
-        if (
-          wRig &&
-          wRig.root.position.x >= 2.0 &&
-          wRig.root.position.x <= 4.15
-        ) {
+        if (wRig && wRig.root.position.x >= 2.0 && wRig.root.position.x <= 4.15) {
           walkInAtGate = true;
           break;
+        }
+      }
+      if (!walkInAtGate) {
+        for (let i = 0; i < incomingCrowdVisitors.length; i++) {
+          const inc = incomingCrowdVisitors[i];
+          if (
+            inc.curve &&
+            inc.rig.root.position.x >= 2.0 &&
+            inc.rig.root.position.x <= 4.15
+          ) {
+            walkInAtGate = true;
+            break;
+          }
         }
       }
       const wantsRopeOpen = guardOpenTimer > 0 || travelerAtGate || walkInAtGate;
@@ -1599,10 +1917,10 @@ export function DeskQueueScene({
       securityBarrier.guardHeadGroup.rotation.y =
         Math.sin(elapsedSec * 0.9) * 0.06 + 0.16 * ropeLiftAmount;
 
-      // Collect any active walkers threading through the right-side crowd so bystanders step aside when brushed
-      const activeCrowdWalkers: Array<{ x: number; z: number }> = [];
+      // Collect any active walkers threading through the right-side crowd (reused array to avoid GC churn)
+      _activeCrowdWalkers.length = 0;
       if (travelingVisitor && travelingVisitor.rig.root.position.x > 2.85) {
-        activeCrowdWalkers.push({
+        _activeCrowdWalkers.push({
           x: travelingVisitor.rig.root.position.x,
           z: travelingVisitor.rig.root.position.z,
         });
@@ -1610,17 +1928,27 @@ export function DeskQueueScene({
       for (const wId of queueWalkIns.keys()) {
         const wRig = queueVisitors.get(wId);
         if (wRig && wRig.root.position.x > 2.85) {
-          activeCrowdWalkers.push({
+          _activeCrowdWalkers.push({
             x: wRig.root.position.x,
             z: wRig.root.position.z,
           });
         }
       }
+      for (let i = 0; i < incomingCrowdVisitors.length; i++) {
+        const inc = incomingCrowdVisitors[i];
+        if (inc.curve && inc.rig.root.position.x > 2.85) {
+          _activeCrowdWalkers.push({
+            x: inc.rig.root.position.x,
+            z: inc.rig.root.position.z,
+          });
+        }
+      }
+      const activeCrowdWalkers = _activeCrowdWalkers;
 
       // 6. Update Right Outside Crowd (paused cleanly when animationsPaused; calmer sway & gentler parting otherwise)
       for (let c = 0; c < crowdRigs.length; c++) {
         const rig = crowdRigs[c];
-        if (!rig.root.visible) continue;
+        if (!rig || !rig.root.visible) continue;
         const slot = RIGHT_CROWD_SLOTS[c];
         const isHovered =
           hoveredTarget?.zone === 'crowd' && hoveredTarget.crowdIndex === c;
@@ -1748,7 +2076,55 @@ export function DeskQueueScene({
         }
       }
 
+      // Subtle hover zoom pop on the 3 framed wall certificates
+      for (let t = 0; t < officeCertificates.hitTargets.length; t++) {
+        const target = officeCertificates.hitTargets[t];
+        const isCertHovered = hoveredCertificate === target.variant;
+        const desiredScale = isCertHovered ? 1.08 : 1.0;
+        const desiredZ = isCertHovered ? 0.095 : 0.032;
+        if (paused) {
+          target.frameGroup.scale.setScalar(desiredScale);
+          target.frameGroup.position.z = desiredZ;
+        } else {
+          const nextScale = THREE.MathUtils.damp(target.frameGroup.scale.x, desiredScale, 12, delta);
+          target.frameGroup.scale.setScalar(nextScale);
+          target.frameGroup.position.z = THREE.MathUtils.damp(target.frameGroup.position.z, desiredZ, 12, delta);
+        }
+      }
+
+      // Consultant entrance choreography triggered right after submitting advisor name
+      const requestedMode = stateRef.current.consultantEntranceMode;
+      if (requestedMode !== lastRequestedEntranceMode) {
+        lastRequestedEntranceMode = requestedMode;
+        if (requestedMode === 'waiting') {
+          entrancePhase = 'waiting';
+          entranceElapsed = 0;
+          applyConsultantWaitingState();
+        } else if (requestedMode === 'entering') {
+          if (paused) {
+            entrancePhase = 'seated';
+            applyConsultantSeatedState();
+          } else {
+            entrancePhase = 'walk';
+            entranceElapsed = 0;
+            consultant.root.visible = true;
+            consultant.root.position.set(-4.35, 0, 4.95);
+            deskRig.laptopLidPivot.rotation.z = LAPTOP_CLOSED_ROT_Z;
+            deskRig.screenMat.emissiveIntensity = 0.0;
+          }
+        } else if (requestedMode === 'seated') {
+          entrancePhase = 'seated';
+          applyConsultantSeatedState();
+        }
+      }
+
       if (paused) {
+        if (entrancePhase === 'waiting') {
+          applyConsultantWaitingState();
+        } else {
+          entrancePhase = 'seated';
+          applyConsultantSeatedState();
+        }
         consultant.headGroup.rotation.z = 0;
         consultant.leftArmPivot.rotation.z = 0;
         consultant.rightArmPivot.rotation.z = 0;
@@ -1757,9 +2133,93 @@ export function DeskQueueScene({
         securityBarrier.rightArmPivot.rotation.z = 0.08;
         securityBarrier.guardHeadGroup.rotation.y = 0;
       } else {
-        consultant.headGroup.rotation.z = Math.sin(elapsedSec * 1.4) * 0.035;
-        consultant.leftArmPivot.rotation.z = Math.sin(elapsedSec * 5.2) * 0.04;
-        consultant.rightArmPivot.rotation.z = -Math.sin(elapsedSec * 5.2) * 0.04;
+        if (entrancePhase === 'walk') {
+          entranceElapsed += delta;
+          const walkDuration = 2.4;
+          const t = Math.min(1, entranceElapsed / walkDuration);
+          consultantWalkCurve.getPoint(t, _curvePos);
+          consultantWalkCurve.getPoint(Math.min(1, t + 0.04), _curveAhead);
+          consultant.root.position.copy(_curvePos);
+          const wdx = _curveAhead.x - _curvePos.x;
+          const wdz = _curveAhead.z - _curvePos.z;
+          if (Math.hypot(wdx, wdz) > 0.001) {
+            const targetYaw = Math.atan2(-wdz, wdx);
+            const yawDiff = Math.atan2(
+              Math.sin(targetYaw - consultant.root.rotation.y),
+              Math.cos(targetYaw - consultant.root.rotation.y)
+            );
+            consultant.root.rotation.y = THREE.MathUtils.damp(
+              consultant.root.rotation.y,
+              consultant.root.rotation.y + yawDiff,
+              10,
+              delta
+            );
+          }
+          const walkCycle = entranceElapsed * 8.4;
+          consultant.leftLegPivot.rotation.z = Math.sin(walkCycle) * 0.44;
+          consultant.rightLegPivot.rotation.z = -Math.sin(walkCycle) * 0.44;
+          consultant.leftArmPivot.rotation.z = -Math.PI * 0.44 + Math.sin(walkCycle) * 0.25;
+          consultant.rightArmPivot.rotation.z = -Math.PI * 0.44 - Math.sin(walkCycle) * 0.25;
+          consultant.bodyGroup.position.y = Math.abs(Math.sin(walkCycle)) * 0.036;
+          consultant.headGroup.rotation.z = 0;
+          if (t >= 1) {
+            entrancePhase = 'sit';
+            entranceElapsed = 0;
+          }
+        } else if (entrancePhase === 'sit') {
+          entranceElapsed += delta;
+          const sitDuration = 0.65;
+          const t = Math.min(1, entranceElapsed / sitDuration);
+          const eased = 1 - Math.pow(1 - t, 3);
+          consultant.root.position.set(CONSULTANT_POSITION.x, 0, CONSULTANT_POSITION.z);
+          const sitYawDiff = Math.atan2(
+            Math.sin(-0.22 - consultant.root.rotation.y),
+            Math.cos(-0.22 - consultant.root.rotation.y)
+          );
+          consultant.root.rotation.y = THREE.MathUtils.damp(
+            consultant.root.rotation.y,
+            consultant.root.rotation.y + sitYawDiff,
+            11,
+            delta
+          );
+          consultant.leftLegPivot.rotation.z = THREE.MathUtils.lerp(0, SEATED_LEG_ROT_Z, eased);
+          consultant.rightLegPivot.rotation.z = THREE.MathUtils.lerp(0, SEATED_LEG_ROT_Z, eased);
+          consultant.leftArmPivot.rotation.z = THREE.MathUtils.lerp(-Math.PI * 0.4, 0, eased);
+          consultant.rightArmPivot.rotation.z = THREE.MathUtils.lerp(-Math.PI * 0.4, 0, eased);
+          consultant.bodyGroup.position.y = -0.05 * Math.sin(eased * Math.PI);
+          if (t >= 1) {
+            entrancePhase = 'open_laptop';
+            entranceElapsed = 0;
+          }
+        } else if (entrancePhase === 'open_laptop') {
+          entranceElapsed += delta;
+          const openDuration = 0.95;
+          const t = Math.min(1, entranceElapsed / openDuration);
+          const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+          consultant.bodyGroup.position.y = 0;
+          consultant.leftLegPivot.rotation.z = SEATED_LEG_ROT_Z;
+          consultant.rightLegPivot.rotation.z = SEATED_LEG_ROT_Z;
+          // Reach gently upward toward laptop edge as lid swings up & screen lights up
+          const reach = Math.sin(t * Math.PI) * 0.42;
+          consultant.leftArmPivot.rotation.z = 0.08 + reach * 0.65;
+          consultant.rightArmPivot.rotation.z = 0.08 + reach * 0.9;
+          deskRig.laptopLidPivot.rotation.z = THREE.MathUtils.lerp(
+            LAPTOP_CLOSED_ROT_Z,
+            LAPTOP_OPEN_ROT_Z,
+            eased
+          );
+          deskRig.screenMat.emissiveIntensity = THREE.MathUtils.lerp(0.0, 0.52, eased);
+          if (t >= 1) {
+            entrancePhase = 'seated';
+            entranceElapsed = 0;
+          }
+        } else if (entrancePhase === 'seated') {
+          consultant.headGroup.rotation.z = Math.sin(elapsedSec * 1.4) * 0.035;
+          consultant.leftArmPivot.rotation.z = Math.sin(elapsedSec * 5.2) * 0.04;
+          consultant.rightArmPivot.rotation.z = -Math.sin(elapsedSec * 5.2) * 0.04;
+          deskRig.laptopLidPivot.rotation.z = LAPTOP_OPEN_ROT_Z;
+          deskRig.screenMat.emissiveIntensity = 0.44;
+        }
 
         // 7. Advance graceful cross-sky birds along randomized spline routes (paused cleanly when animationsPaused)
         for (let b = 0; b < birdActors.length; b++) {
@@ -1799,7 +2259,7 @@ export function DeskQueueScene({
 
       // Keep crisp vector DOM speech bubble pinned above the front visitor (slot 0)
       // using damped GPU subpixel translate3d so bobbing & queue transitions are silky-smooth
-      const frontItem = !spinning && list.length > 0 ? list[wrapIndex(cursor, list.length)] : null;
+      const frontItem = !spinning ? (targetOfficeQueue[0] ?? null) : null;
       const frontRig = frontItem ? queueVisitors.get(frontItem.id) : undefined;
       const isHoveringFront =
         frontItem !== null &&
@@ -1824,9 +2284,8 @@ export function DeskQueueScene({
           if (isHoveringFront) {
             frontBubbleRef.current.style.opacity = '0';
           } else {
-            const rect = renderer.domElement.getBoundingClientRect();
-            const w = rect.width || container?.clientWidth || 1440;
-            const h = rect.height || container?.clientHeight || 900;
+            const w = cachedViewportW;
+            const h = cachedViewportH;
             headProjPos.set(
               frontRig.root.position.x,
               frontRig.root.position.y + 1.56 * frontRig.root.scale.y,
@@ -1863,7 +2322,7 @@ export function DeskQueueScene({
       if (hoveredTarget && bubbleRef.current) {
         let activeRig: VisitorRig | undefined;
         if (hoveredTarget.zone === 'crowd') {
-          activeRig = crowdRigs[hoveredTarget.crowdIndex];
+          activeRig = crowdRigs[hoveredTarget.crowdIndex] ?? undefined;
         } else {
           activeRig = queueVisitors.get(hoveredTarget.dilemmaId);
         }
@@ -1871,6 +2330,33 @@ export function DeskQueueScene({
           const pos = getHoveredHeadProjection(activeRig, hoveredTarget.zone);
           bubbleRef.current.style.transform = `translate3d(${pos.screenX.toFixed(2)}px, ${pos.screenY.toFixed(2)}px, 0) translate(-50%, -100%)`;
         }
+      }
+
+      // Pin crisp advisor name tag directly above the live consultant's head (follows walk-in & sit!)
+      if (consultantTagRef.current) {
+        if (!consultant.root.visible) {
+          consultantTagRef.current.style.opacity = '0';
+        } else {
+          const w = cachedViewportW;
+          const h = cachedViewportH;
+          headProjPos.set(
+            consultant.root.position.x - 0.04,
+            1.50 + consultant.bodyGroup.position.y,
+            consultant.root.position.z
+          );
+          const tagScreen = worldToScreen(headProjPos, camera, w, h);
+          if (tagScreen.visible && tagScreen.x > 24 && tagScreen.x < w / 2 - 220) {
+            consultantTagRef.current.style.transform = `translate3d(${tagScreen.x.toFixed(2)}px, ${tagScreen.y.toFixed(2)}px, 0) translate(-50%, -100%)`;
+            consultantTagRef.current.style.opacity = '1';
+          } else {
+            consultantTagRef.current.style.opacity = '0';
+          }
+        }
+      }
+
+      if (interactablesDirty) {
+        interactablesDirty = false;
+        rebuildInteractables();
       }
 
       renderer.render(scene, camera);
@@ -1918,6 +2404,8 @@ export function DeskQueueScene({
         }
       });
 
+      deskNameplate.dispose();
+      officeCertificates.dispose();
       clearVisitorSharedResources();
       shadowTex.dispose();
       envTarget.dispose();
@@ -1933,7 +2421,7 @@ export function DeskQueueScene({
       {/* Full-Viewport Flanking 3D Stage on Desktop (>=1024px) */}
       <div
         className="fixed inset-0 z-0 hidden lg:block"
-        aria-label="Sol danışma masası, güvenlik noktası ve sağ 40 kişilik izleyici kalabalığı 3D sahnesi"
+        aria-label="Sol danışma masası, güvenlik noktası ve sağ bekleyen kalabalık 3D sahnesi"
       >
         <div
           aria-hidden="true"
@@ -1947,27 +2435,28 @@ export function DeskQueueScene({
 
         <div
           onClick={(e) => e.stopPropagation()}
-          className="pointer-events-auto absolute top-4 left-6 z-20 flex items-center gap-2 text-xs text-[#5C5850]"
+          className="pointer-events-auto absolute top-4 left-6 z-20 flex max-w-[calc(50vw-295px)] items-center gap-2 text-xs text-[#5C5850]"
         >
           {isEditingTitle ? (
             <input
               type="text"
               autoFocus
-              maxLength={28}
+              maxLength={ADVISOR_NAME_MAX_LENGTH}
               value={titleDraft}
+              onFocus={(e) => e.currentTarget.select()}
               onChange={(e) => setTitleDraft(e.target.value)}
-              onBlur={commitOfficeTitle}
+              onBlur={commitAdvisorName}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  commitOfficeTitle();
+                  commitAdvisorName();
                 } else if (e.key === 'Escape') {
                   e.preventDefault();
-                  setTitleDraft(officeTitle);
+                  setTitleDraft(advisorName);
                   setIsEditingTitle(false);
                 }
               }}
-              aria-label="Ofis adını düzenle"
+              aria-label="Danışman adını düzenle"
               data-testid="office-title-input"
               className="w-36 rounded border border-[#191919] bg-white px-2 py-0.5 text-xs font-medium text-[#191919] focus:outline-none"
             />
@@ -1975,28 +2464,61 @@ export function DeskQueueScene({
             <button
               type="button"
               onClick={() => {
-                setTitleDraft(officeTitle);
+                setTitleDraft(advisorName);
                 setIsEditingTitle(true);
               }}
               data-testid="office-title-button"
-              title="İsmi düzenlemek için tıkla"
-              className="group inline-flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 font-medium text-[#191919] transition-colors hover:bg-[#EAE5D9]/70 focus-visible:outline-2 focus-visible:outline-[#191919]"
+              title="Adını düzenlemek için tıkla"
+              className="group inline-flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-0.5 font-medium text-[#191919] transition-colors hover:bg-[#EAE5D9]/80 focus-visible:outline-2 focus-visible:outline-[#191919]"
             >
-              <span>{officeTitle}</span>
+              <span className="truncate">{advisorName}</span>
               <Pencil
-                className="h-3 w-3 text-[#6B6B6B] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                className="h-3 w-3 shrink-0 text-[#5C5850] opacity-85 transition-opacity group-hover:text-[#191919] group-hover:opacity-100"
                 aria-hidden="true"
               />
             </button>
           )}
           <span aria-hidden="true">·</span>
-          <span>4 Kişilik Sıra</span>
+          <span className="shrink-0">Danışma Ofisi</span>
+          <span className="hidden xl:inline" aria-hidden="true">·</span>
+          <span
+            data-testid="office-queue-count"
+            className="hidden shrink-0 tabular-nums xl:inline"
+          >
+            {officeQueue.length} içeride
+          </span>
+          <span className="hidden 2xl:inline" aria-hidden="true">·</span>
+          <span className="hidden shrink-0 tabular-nums 2xl:inline">
+            {answeredCount} karar
+          </span>
         </div>
 
-        <div className="pointer-events-none absolute top-4 right-6 z-20 flex max-w-[calc(50vw-295px)] items-center justify-end gap-2 text-xs text-[#5C5850]">
-          <span className="truncate font-medium text-[#191919]">Dışarıda Bekleyenler</span>
-          <span className="hidden xl:inline" aria-hidden="true">·</span>
-          <span className="hidden truncate xl:inline">Üzerine gel, tıkla ve içeri al</span>
+        <div className="pointer-events-none absolute top-4 right-6 z-20 flex max-w-[calc(50vw-295px)] flex-col items-end gap-1.5 text-right text-xs text-[#5C5850]">
+          <div className="flex items-center justify-end gap-2">
+            <span className="truncate font-medium text-[#191919]">Dışarıda Bekleyenler</span>
+            <span aria-hidden="true">·</span>
+            <span
+              data-testid="outside-crowd-count"
+              className="shrink-0 font-semibold tabular-nums text-[#191919]"
+            >
+              {outsideQueue.length} kişi
+            </span>
+          </div>
+          {crowdToast && (
+            <p
+              key={crowdToast.id}
+              data-testid="crowd-growth-toast"
+              className={`max-w-[280px] rounded-md border bg-[#FBF9F5]/95 px-2.5 py-1 text-[11.5px] font-medium leading-snug shadow-xs ${
+                crowdToast.tone === 'majority'
+                  ? 'border-[#C2D8CC] text-[#2F5B46]'
+                  : crowdToast.tone === 'minority'
+                    ? 'border-[#CFC5DE] text-[#513E73]'
+                    : 'border-[#DED9CF] text-[#4B4740]'
+              }`}
+            >
+              {crowdToast.headline}
+            </p>
+          )}
         </div>
 
         {/* Live Camera Angle Picker + Animation Pause Toggle */}
@@ -2088,6 +2610,18 @@ export function DeskQueueScene({
             3D sahne yeniden yükleniyor...
           </div>
         )}
+      </div>
+
+      {/* Crisp floating name tag pinned above the seated consultant */}
+      <div
+        ref={consultantTagRef}
+        data-testid="consultant-name-tag"
+        className="pointer-events-none fixed top-0 left-0 z-10 hidden will-change-transform lg:block"
+        style={{ opacity: 0 }}
+      >
+        <div className="rounded-md border border-[#CFC7B7] bg-[#FBF9F5]/95 px-2 py-0.5 text-[10.5px] font-semibold tracking-[-0.01em] text-[#191919] shadow-xs">
+          {advisorName}
+        </div>
       </div>
 
       {/* Crisp Vector DOM Speech Bubble above the front visitor at the desk */}

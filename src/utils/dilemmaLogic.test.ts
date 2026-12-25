@@ -4,11 +4,15 @@ import {
   applyVoteToDilemmas,
   calculatePercentages,
   clampIndex,
+  computeQueuePartition,
   createDilemmaRecord,
+  DEFAULT_ADVISOR_NAME,
+  evaluateAnswerCrowdGrowth,
   filterActiveDilemmas,
   formatRemainingTime,
   getFocusWindowSlots,
   getLeftQueueIds,
+  normalizeAdvisorName,
   promoteDilemmaToFront,
   syncCrowdSlotDilemmaIds,
   wrapIndex,
@@ -204,4 +208,107 @@ test('syncCrowdSlotDilemmaIds keeps right crowd distinct from left 4-person queu
   for (const id of advanced) {
     assert.equal(nextQueueIds.has(id), false);
   }
+});
+
+test('getFocusWindowSlots bounded mode does not wrap past frontier', () => {
+  const items = [0, 1, 2, 3, 4, 5].map((i) => makeDilemma(`d-${i}`, 30));
+  const atStart = getFocusWindowSlots(items, 0, { bounded: true });
+  assert.deepEqual(
+    atStart.map((s) => s.dilemma?.id ?? null),
+    [null, 'd-0', 'd-1', 'd-2', 'd-3']
+  );
+
+  const atEnd = getFocusWindowSlots(items, 5, { bounded: true });
+  assert.deepEqual(
+    atEnd.map((s) => s.dilemma?.id ?? null),
+    ['d-4', 'd-5', null, null, null]
+  );
+});
+
+test('normalizeAdvisorName trims spaces, clamps length, and falls back to Danışman', () => {
+  assert.equal(normalizeAdvisorName('   '), DEFAULT_ADVISOR_NAME);
+  assert.equal(normalizeAdvisorName('  Arif   Karaca  '), 'Arif Karaca');
+  assert.equal(normalizeAdvisorName('A'.repeat(40)).length, 24);
+});
+
+test('evaluateAnswerCrowdGrowth grows crowd for BOTH majority and minority choices', () => {
+  const majority = evaluateAnswerCrowdGrowth({
+    votesA: 80,
+    votesB: 20,
+    choice: 'A',
+    currentCrowdCount: 3,
+    maxCrowdCount: 40,
+    lockedQuestionsCount: 10,
+    rng: () => 0.5,
+  });
+  assert.equal(majority.isMajority, true);
+  assert.ok(majority.crowdDelta >= 1 && majority.crowdDelta <= 3);
+  assert.equal(majority.crowdDelta, majority.unlockDelta);
+
+  const minority = evaluateAnswerCrowdGrowth({
+    votesA: 80,
+    votesB: 20,
+    choice: 'B',
+    currentCrowdCount: 3,
+    maxCrowdCount: 40,
+    lockedQuestionsCount: 10,
+    rng: () => 0.5,
+  });
+  assert.equal(minority.isMajority, false);
+  assert.equal(minority.tone, 'minority');
+  assert.ok(minority.crowdDelta >= 1 && minority.crowdDelta <= 3);
+  assert.equal(minority.crowdDelta, minority.unlockDelta);
+
+  // Strictly capped by actual remaining locked questions (never invents phantom crowd members)
+  const limitedLocked = evaluateAnswerCrowdGrowth({
+    votesA: 50,
+    votesB: 50,
+    choice: 'A',
+    currentCrowdCount: 3,
+    maxCrowdCount: 40,
+    lockedQuestionsCount: 1,
+    rng: () => 0.1,
+  });
+  assert.equal(limitedLocked.unlockDelta, 1);
+  assert.equal(limitedLocked.crowdDelta, 1);
+
+  const capped = evaluateAnswerCrowdGrowth({
+    votesA: 50,
+    votesB: 50,
+    choice: 'A',
+    currentCrowdCount: 40,
+    maxCrowdCount: 40,
+    lockedQuestionsCount: 0,
+    rng: () => 0.2,
+  });
+  assert.equal(capped.isTie, true);
+  assert.equal(capped.crowdDelta, 0);
+  assert.equal(capped.unlockDelta, 0);
+});
+
+test('computeQueuePartition maps every visible person 1-to-1 to unlocked unanswered dilemmas', () => {
+  const items = Array.from({ length: 7 }, (_, i) => makeDilemma(`d-${i}`, 30));
+
+  // Initial state: 7 unlocked, 0 answered -> exactly 4 inside office, 3 waiting outside, no overlap
+  const opening = computeQueuePartition(items, 0, {}, 4);
+  assert.deepEqual(opening.officeQueue.map((d) => d.id), ['d-0', 'd-1', 'd-2', 'd-3']);
+  assert.deepEqual(opening.outsideQueue.map((d) => d.id), ['d-4', 'd-5', 'd-6']);
+  assert.equal(opening.totalWaiting, 7);
+
+  // Answering d-0 removes d-0 permanently once cursor moves to d-1
+  const afterAnswer = computeQueuePartition(items, 1, { 'd-0': 'A' }, 4);
+  assert.deepEqual(afterAnswer.officeQueue.map((d) => d.id), ['d-1', 'd-2', 'd-3', 'd-4']);
+  assert.deepEqual(afterAnswer.outsideQueue.map((d) => d.id), ['d-5', 'd-6']);
+  assert.equal(afterAnswer.totalWaiting, 6);
+
+  // Scrolling back to review answered d-0 keeps d-0 at the desk while remaining slots hold real unanswered ones
+  const reviewing = computeQueuePartition(items, 0, { 'd-0': 'A' }, 4);
+  assert.deepEqual(reviewing.officeQueue.map((d) => d.id), ['d-0', 'd-1', 'd-2', 'd-3']);
+  assert.deepEqual(reviewing.outsideQueue.map((d) => d.id), ['d-4', 'd-5', 'd-6']);
+
+  // Near the end with fewer than 4 remaining: office shrinks honestly with zero wrapping/duplicates
+  const nearEnd = computeQueuePartition(items, 5, { 'd-0': 'A', 'd-1': 'B' }, 4);
+  assert.deepEqual(nearEnd.officeQueue.map((d) => d.id), ['d-5', 'd-6']);
+  assert.deepEqual(nearEnd.outsideQueue.map((d) => d.id), ['d-2', 'd-3', 'd-4']);
+  assert.equal(nearEnd.totalWaiting, 5);
 });

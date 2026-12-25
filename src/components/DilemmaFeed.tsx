@@ -10,29 +10,69 @@ import {
 import { createInitialMockDilemmas } from '../data/mockDilemmas';
 import {
   applyVoteToDilemmas,
+  computeQueuePartition,
   createDilemmaRecord,
+  DEFAULT_ADVISOR_NAME,
+  evaluateAnswerCrowdGrowth,
   filterActiveDilemmas,
   getFocusWindowSlots,
+  INITIAL_UNLOCKED_COUNT,
+  normalizeAdvisorName,
+  OFFICE_QUEUE_CAPACITY,
   promoteDilemmaToFront,
-  wrapIndex,
   type Dilemma,
   type DurationMinutes,
   type VoteChoice,
 } from '../utils/dilemmaLogic';
+import { RIGHT_CROWD_SLOTS } from '../scene/deskQueueBuilders';
+import { AnsweredModal } from './AnsweredModal';
 import { AskDilemmaModal } from './AskDilemmaModal';
+import {
+  CertificateModal,
+  pickRotatingCertificateTrio,
+  type CertificateTrio,
+  type CertificateVariant,
+} from './CertificateModal';
 import {
   DeskQueueScene,
   MobileQueueStrip,
+  type ConsultantEntranceMode,
   type CrowdDeliveryEvent,
+  type CrowdGrowthToast,
   type VoteReactionEvent,
 } from './DeskQueueScene';
 import { DilemmaItem } from './DilemmaItem';
 import { IkillemLogo } from './IkillemLogo';
+import { WelcomeNameModal } from './WelcomeNameModal';
 
 const DEVICE_ID_KEY = 'ikillem_device_id';
 const VOTES_STORAGE_KEY = 'ikillem_user_votes';
 const CUSTOM_DILEMMAS_KEY = 'ikillem_custom_dilemmas';
 const ANIMATIONS_PAUSED_KEY = 'ikillem_animations_paused';
+const ADVISOR_NAME_SESSION_KEY = 'ikillem_session_advisor_name';
+const UNLOCKED_COUNT_SESSION_KEY = 'ikillem_session_unlocked_count';
+
+function readSessionAdvisorName(): string | null {
+  try {
+    const raw = sessionStorage.getItem(ADVISOR_NAME_SESSION_KEY);
+    if (!raw || raw.trim().length === 0) return null;
+    return normalizeAdvisorName(raw);
+  } catch {
+    return null;
+  }
+}
+
+function readSessionPositiveInt(key: string, fallback: number, max: number): number {
+  try {
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) return fallback;
+    return Math.min(max, parsed);
+  } catch {
+    return fallback;
+  }
+}
 
 function readStoredVotes(): Record<string, VoteChoice> {
   try {
@@ -102,8 +142,33 @@ export function DilemmaFeed() {
   const [deviceId] = useState<string>(initialData.deviceId);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [isAskModalOpen, setIsAskModalOpen] = useState<boolean>(false);
+  const [isAnsweredModalOpen, setIsAnsweredModalOpen] = useState<boolean>(false);
+  const [justVotedId, setJustVotedId] = useState<string | null>(null);
+  const [selectedCertificate, setSelectedCertificate] =
+    useState<CertificateVariant | null>(null);
+  const [certificateTrio] = useState<CertificateTrio>(() =>
+    pickRotatingCertificateTrio()
+  );
+  const [advisorName, setAdvisorName] = useState<string | null>(readSessionAdvisorName);
+  const [consultantEntranceMode, setConsultantEntranceMode] =
+    useState<ConsultantEntranceMode>(() =>
+      readSessionAdvisorName() ? 'seated' : 'waiting'
+    );
+  const [unlockedCount, setUnlockedCount] = useState<number>(() => {
+    const stored = readSessionPositiveInt(
+      UNLOCKED_COUNT_SESSION_KEY,
+      INITIAL_UNLOCKED_COUNT,
+      120
+    );
+    const activeCount = filterActiveDilemmas(initialData.dilemmas, Date.now()).length;
+    const answeredInActive = filterActiveDilemmas(initialData.dilemmas, Date.now()).filter((d) =>
+      Boolean(initialData.votes[d.id])
+    ).length;
+    return Math.min(activeCount, Math.max(stored, answeredInActive + INITIAL_UNLOCKED_COUNT));
+  });
+  const [crowdToast, setCrowdToast] = useState<CrowdGrowthToast | null>(null);
 
-  // Monotonic infinite scroll cursor + direction for seamless circular scrolling
+  // Bounded progressive scroll cursor + direction
   const [scrollCursor, setScrollCursor] = useState<number>(0);
   const [scrollDirection, setScrollDirection] = useState<1 | -1>(1);
   const [focusedOption, setFocusedOption] = useState<VoteChoice>('A');
@@ -129,18 +194,59 @@ export function DilemmaFeed() {
   const touchStartYRef = useRef<number | null>(null);
   const voteSeqRef = useRef<number>(0);
   const deliverySeqRef = useRef<number>(0);
+  const toastSeqRef = useRef<number>(0);
+  const toastTimerRef = useRef<number | null>(null);
   const spinTimersRef = useRef<number[]>([]);
+  const pendingPromoteRef = useRef<{ dilemmaId: string; apply: () => void } | null>(null);
   const autoAdvanceTimerRef = useRef<number | null>(null);
   const scrollCursorRef = useRef<number>(0);
   scrollCursorRef.current = scrollCursor;
 
+  const isWelcomeOpen = advisorName === null;
+
+  const handleSetAdvisorName = useCallback((rawName: string) => {
+    const clean = normalizeAdvisorName(rawName);
+    setAdvisorName(clean);
+    setConsultantEntranceMode((prev) => (prev === 'waiting' ? 'entering' : prev));
+    try {
+      sessionStorage.setItem(ADVISOR_NAME_SESSION_KEY, clean);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  const showCrowdToast = useCallback(
+    (headline: string, tone: 'majority' | 'minority' | 'close') => {
+      toastSeqRef.current += 1;
+      setCrowdToast({ id: toastSeqRef.current, headline, tone });
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(() => {
+        toastTimerRef.current = null;
+        setCrowdToast(null);
+      }, 5000);
+    },
+    []
+  );
+
+  const persistUnlockedCount = useCallback((next: number) => {
+    try {
+      sessionStorage.setItem(UNLOCKED_COUNT_SESSION_KEY, String(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
   const clearSpinTimers = useCallback(() => {
     spinTimersRef.current.forEach((id) => window.clearTimeout(id));
     spinTimersRef.current = [];
+    pendingPromoteRef.current = null;
     if (autoAdvanceTimerRef.current !== null) {
       window.clearTimeout(autoAdvanceTimerRef.current);
       autoAdvanceTimerRef.current = null;
     }
+    setJustVotedId(null);
   }, []);
 
   const toggleAnimationsPaused = useCallback(() => {
@@ -165,6 +271,9 @@ export function DilemmaFeed() {
     }, 30_000);
     return () => {
       window.clearInterval(timer);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
       clearSpinTimers();
     };
   }, [clearSpinTimers]);
@@ -174,38 +283,90 @@ export function DilemmaFeed() {
     [dilemmas, nowMs]
   );
 
-  const activeDilemmaIndex = wrapIndex(scrollCursor, activeDilemmas.length);
+  const unlockedPool = useMemo(
+    () => activeDilemmas.slice(0, Math.min(unlockedCount, activeDilemmas.length)),
+    [activeDilemmas, unlockedCount]
+  );
+
+  // Keep only unanswered unlocked dilemmas in the live feed (plus the single just-voted item during its brief % reveal)
+  const unlockedDilemmas = useMemo(
+    () => unlockedPool.filter((d) => !userVotes[d.id] || d.id === justVotedId),
+    [unlockedPool, userVotes, justVotedId]
+  );
+
+  const answeredDilemmas = useMemo(() => {
+    const byId = new Map(activeDilemmas.map((d) => [d.id, d]));
+    const orderedIds = Object.keys(userVotes).reverse();
+    const list: Dilemma[] = [];
+    for (const id of orderedIds) {
+      const item = byId.get(id);
+      if (item) list.push(item);
+    }
+    return list;
+  }, [activeDilemmas, userVotes]);
+
+  const answeredIds = useMemo(
+    () => answeredDilemmas.map((d) => d.id),
+    [answeredDilemmas]
+  );
+
+  const lockedCount = Math.max(0, activeDilemmas.length - unlockedPool.length);
+  const maxCursor = Math.max(0, unlockedDilemmas.length - 1);
+  const activeDilemmaIndex = Math.max(0, Math.min(scrollCursor, maxCursor));
+  const answeredCount = answeredDilemmas.length;
+
+  const { officeQueue, outsideQueue } = useMemo(
+    () =>
+      computeQueuePartition(
+        unlockedDilemmas,
+        activeDilemmaIndex,
+        userVotes,
+        OFFICE_QUEUE_CAPACITY
+      ),
+    [unlockedDilemmas, activeDilemmaIndex, userVotes]
+  );
+
+  useEffect(() => {
+    if (scrollCursor > maxCursor) {
+      setScrollCursor(maxCursor);
+    }
+  }, [maxCursor, scrollCursor]);
 
   const windowSlots = useMemo(
-    () => getFocusWindowSlots(activeDilemmas, scrollCursor),
-    [activeDilemmas, scrollCursor]
+    () => getFocusWindowSlots(unlockedDilemmas, activeDilemmaIndex, { bounded: true }),
+    [unlockedDilemmas, activeDilemmaIndex]
   );
 
   const stepCursor = useCallback(
     (delta: number) => {
-      if (activeDilemmas.length === 0 || delta === 0) return;
+      if (unlockedDilemmas.length === 0 || delta === 0) return;
+      const current = Math.max(0, Math.min(scrollCursorRef.current, maxCursor));
+      const next = Math.max(0, Math.min(maxCursor, current + delta));
+      if (next === current) return;
       clearSpinTimers();
       setIsWheelSpinning(false);
       setFocusedOption('A');
-      setScrollDirection(delta > 0 ? 1 : -1);
-      setScrollCursor((prev) => prev + delta);
+      setScrollDirection(next > current ? 1 : -1);
+      setScrollCursor(next);
     },
-    [activeDilemmas.length, clearSpinTimers]
+    [clearSpinTimers, maxCursor, unlockedDilemmas.length]
   );
 
   // Crowd click choreography: character walks across to left front while center wheel spins & letter tab hands off
   const handleSelectFromCrowd = useCallback(
     (targetDilemmaId: string, crowdIndex: number) => {
       if (activeDilemmas.length === 0) return;
-      const targetItem = activeDilemmas.find((d) => d.id === targetDilemmaId);
-      if (!targetItem) return;
+      const targetIdxInFull = activeDilemmas.findIndex((d) => d.id === targetDilemmaId);
+      if (targetIdxInFull === -1) return;
 
       clearSpinTimers();
 
-      const originActiveIdx = wrapIndex(
-        scrollCursorRef.current,
-        activeDilemmas.length
+      const originActiveIdx = Math.max(
+        0,
+        Math.min(scrollCursorRef.current, Math.max(0, unlockedDilemmas.length - 1))
       );
+
+      const anchorId = unlockedDilemmas[originActiveIdx]?.id;
 
       deliverySeqRef.current += 1;
       setCrowdDeliveryEvent({
@@ -214,69 +375,72 @@ export function DilemmaFeed() {
         seq: deliverySeqRef.current,
       });
 
-      // When animations are paused, promote cleanly and immediately without slot-spinning
-      if (animationsPaused) {
+      const applyPromote = () => {
         setDilemmas((prevDilemmas) => {
           const activeIds = new Set(
             filterActiveDilemmas(prevDilemmas, Date.now()).map((d) => d.id)
           );
           const activeSubset = prevDilemmas.filter((d) => activeIds.has(d.id));
+          const anchorIdxInActive = anchorId
+            ? activeSubset.findIndex((d) => d.id === anchorId)
+            : 0;
           const promoted = promoteDilemmaToFront(
             activeSubset,
             targetDilemmaId,
-            originActiveIdx
+            anchorIdxInActive >= 0 ? anchorIdxInActive : 0
           );
           const expired = prevDilemmas.filter((d) => !activeIds.has(d.id));
+          const nextCursor = promoted.dilemmas
+            .filter((d) => !userVotes[d.id])
+            .findIndex((d) => d.id === targetDilemmaId);
           setScrollDirection(-1);
-          setScrollCursor(promoted.newActiveIndex);
+          setScrollCursor(nextCursor >= 0 ? nextCursor : 0);
           return [...promoted.dilemmas, ...expired];
         });
+      };
+
+      // When animations are paused, promote cleanly and immediately without slot-spinning
+      if (animationsPaused) {
+        applyPromote();
         setIsWheelSpinning(false);
         return;
       }
 
       setIsWheelSpinning(true);
 
-      const spinDirection: 1 | -1 = Math.random() > 0.35 ? 1 : -1;
-      const baseDelays = [72, 86, 104, 128, 156, 190, 230];
-      const extraDelay = Math.floor(Math.random() * 45);
-      const stepDelays = [...baseDelays, 260 + extraDelay];
+      const finishPromote = () => {
+        if (!pendingPromoteRef.current || pendingPromoteRef.current.dilemmaId !== targetDilemmaId) {
+          return;
+        }
+        const pending = pendingPromoteRef.current;
+        pendingPromoteRef.current = null;
+        spinTimersRef.current.forEach((id) => window.clearTimeout(id));
+        spinTimersRef.current = [];
+        pending.apply();
+        setIsWheelSpinning(false);
+      };
 
-      let elapsed = 0;
-      stepDelays.forEach((stepMs, idx) => {
-        elapsed += stepMs;
-        const isFinal = idx === stepDelays.length - 1;
-        const timerId = window.setTimeout(() => {
-          if (!isFinal) {
-            setScrollDirection(spinDirection);
-            setScrollCursor((prev) => prev + spinDirection);
-            return;
-          }
+      pendingPromoteRef.current = {
+        dilemmaId: targetDilemmaId,
+        apply: applyPromote,
+      };
 
-          // Final landing tick: insert the crowd member's dilemma cleanly at the original front queue index
-          setDilemmas((prevDilemmas) => {
-            const activeIds = new Set(
-              filterActiveDilemmas(prevDilemmas, Date.now()).map((d) => d.id)
-            );
-            const activeSubset = prevDilemmas.filter((d) => activeIds.has(d.id));
-            const promoted = promoteDilemmaToFront(
-              activeSubset,
-              targetDilemmaId,
-              originActiveIdx
-            );
-            const expired = prevDilemmas.filter((d) => !activeIds.has(d.id));
-            setScrollDirection(-1);
-            setScrollCursor(promoted.newActiveIndex);
-            return [...promoted.dilemmas, ...expired];
-          });
-
-          setIsWheelSpinning(false);
-        }, elapsed);
-        spinTimersRef.current.push(timerId);
-      });
+      // Fallback only if rendering is paused/throttled (normally triggered when visitor steps into office)
+      const timerId = window.setTimeout(finishPromote, 2600);
+      spinTimersRef.current.push(timerId);
     },
-    [activeDilemmas, animationsPaused, clearSpinTimers]
+    [activeDilemmas, animationsPaused, clearSpinTimers, unlockedDilemmas, userVotes]
   );
+
+  const handleCrowdTravelerReady = useCallback((dilemmaId: string) => {
+    const pending = pendingPromoteRef.current;
+    if (!pending || pending.dilemmaId !== dilemmaId) return;
+    pendingPromoteRef.current = null;
+    spinTimersRef.current.forEach((id) => window.clearTimeout(id));
+    spinTimersRef.current = [];
+    pending.apply();
+    setIsWheelSpinning(false);
+  }, []);
 
   const handleVote = useCallback(
     (dilemmaId: string, choice: VoteChoice) => {
@@ -286,6 +450,31 @@ export function DilemmaFeed() {
 
       setDilemmas(result.dilemmas);
       setUserVotes(result.votes);
+
+      const updatedItem = result.dilemmas.find((d) => d.id === dilemmaId);
+      let unlockedDelta = 0;
+
+      if (updatedItem) {
+        const outcome = evaluateAnswerCrowdGrowth({
+          choice,
+          votesA: updatedItem.votes_a,
+          votesB: updatedItem.votes_b,
+          currentCrowdCount: outsideQueue.length,
+          maxCrowdCount: RIGHT_CROWD_SLOTS.length,
+          lockedQuestionsCount: lockedCount,
+        });
+        unlockedDelta = outcome.unlockDelta;
+
+        if (outcome.unlockDelta > 0) {
+          const nextUnlocked = Math.min(
+            activeDilemmas.length,
+            unlockedCount + outcome.unlockDelta
+          );
+          setUnlockedCount(nextUnlocked);
+          persistUnlockedCount(nextUnlocked);
+        }
+        showCrowdToast(outcome.headline, outcome.tone);
+      }
 
       voteSeqRef.current += 1;
       setLastVoteEvent({
@@ -300,27 +489,41 @@ export function DilemmaFeed() {
         // Ignore storage quota errors
       }
 
-      // Automatically advance to the next question right after showing the percentage fill
-      const votedSlot = windowSlots.find((s) => s.dilemma?.id === dilemmaId);
-      if (votedSlot && votedSlot.offset >= 0 && activeDilemmas.length > 1) {
-        const stepsToNext = votedSlot.offset + 1;
-        if (autoAdvanceTimerRef.current !== null) {
-          window.clearTimeout(autoAdvanceTimerRef.current);
-        }
-        autoAdvanceTimerRef.current = window.setTimeout(() => {
-          autoAdvanceTimerRef.current = null;
-          setFocusedOption('A');
-          setScrollDirection(1);
-          setScrollCursor((prev) => prev + stepsToNext);
-        }, 750);
+      // Keep just-voted card briefly visible for its percentage fill & celebration,
+      // then archive it cleanly into "Cevapladıklarım" while the next person walks in
+      if (autoAdvanceTimerRef.current !== null) {
+        window.clearTimeout(autoAdvanceTimerRef.current);
       }
+      const votedIndexInFeed = unlockedDilemmas.findIndex((d) => d.id === dilemmaId);
+      setJustVotedId(dilemmaId);
+      setFocusedOption('A');
+      setScrollDirection(1);
+      autoAdvanceTimerRef.current = window.setTimeout(() => {
+        autoAdvanceTimerRef.current = null;
+        setJustVotedId(null);
+        if (votedIndexInFeed >= 0 && votedIndexInFeed < scrollCursorRef.current) {
+          setScrollCursor((prev) => Math.max(0, prev - 1));
+        }
+      }, animationsPaused ? 220 : 820);
     },
-    [activeDilemmas.length, dilemmas, isWheelSpinning, userVotes, windowSlots]
+    [
+      activeDilemmas.length,
+      animationsPaused,
+      dilemmas,
+      isWheelSpinning,
+      lockedCount,
+      outsideQueue.length,
+      persistUnlockedCount,
+      showCrowdToast,
+      unlockedCount,
+      unlockedDilemmas,
+      userVotes,
+    ]
   );
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (isAskModalOpen) return;
+      if (isAskModalOpen || isAnsweredModalOpen || isWelcomeOpen || selectedCertificate !== null) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -347,7 +550,7 @@ export function DilemmaFeed() {
         if (target && (target.tagName === 'BUTTON' || target.tagName === 'A')) {
           return;
         }
-        const centerDilemma = activeDilemmas[activeDilemmaIndex];
+        const centerDilemma = unlockedDilemmas[activeDilemmaIndex];
         if (!centerDilemma || userVotes[centerDilemma.id]) return;
         e.preventDefault();
         handleVote(centerDilemma.id, focusedOption);
@@ -357,11 +560,14 @@ export function DilemmaFeed() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     activeDilemmaIndex,
-    activeDilemmas,
     focusedOption,
     handleVote,
+    isAnsweredModalOpen,
     isAskModalOpen,
+    isWelcomeOpen,
+    selectedCertificate,
     stepCursor,
+    unlockedDilemmas,
     userVotes,
   ]);
 
@@ -380,7 +586,7 @@ export function DilemmaFeed() {
 
   useEffect(() => {
     const handleNativeWheel = (e: globalThis.WheelEvent) => {
-      if (isAskModalOpen) return;
+      if (isAskModalOpen || isAnsweredModalOpen || isWelcomeOpen || selectedCertificate !== null) return;
       if (e.ctrlKey) return;
 
       const target = e.target as Node | null;
@@ -455,7 +661,7 @@ export function DilemmaFeed() {
 
     window.addEventListener('wheel', handleNativeWheel, { passive: false });
     return () => window.removeEventListener('wheel', handleNativeWheel);
-  }, [isAskModalOpen, isWheelSpinning, stepCursor]);
+  }, [isAnsweredModalOpen, isAskModalOpen, isWelcomeOpen, isWheelSpinning, selectedCertificate, stepCursor]);
 
   const handleTouchStart = (e: TouchEvent<HTMLDivElement>) => {
     touchStartYRef.current = e.touches[0].clientY;
@@ -487,6 +693,11 @@ export function DilemmaFeed() {
     setIsWheelSpinning(false);
     setNowMs(Date.now());
     setDilemmas((prev) => [created, ...prev]);
+    setUnlockedCount((prev) => {
+      const next = prev + 1;
+      persistUnlockedCount(next);
+      return next;
+    });
     setFocusedOption('A');
     setScrollDirection(-1);
     setScrollCursor(0);
@@ -518,23 +729,37 @@ export function DilemmaFeed() {
     <MotionConfig reducedMotion="user">
       <div
         data-active-index={activeDilemmaIndex}
-        data-scroll-cursor={scrollCursor}
+        data-scroll-cursor={activeDilemmaIndex}
+        data-unlocked-count={unlockedDilemmas.length}
+        data-office-count={officeQueue.length}
+        data-crowd-count={outsideQueue.length}
         data-spinning={isWheelSpinning ? 'true' : 'false'}
         data-animations-paused={animationsPaused ? 'true' : 'false'}
         className="relative flex min-h-screen w-full justify-center overscroll-none bg-[#F7F4EE] lg:h-dvh lg:overflow-hidden"
       >
-        {/* Full-Viewport Flanking Three.js Stage (Left Desk+4 Queue & Right 28-Person Crowd) */}
+        {/* Full-Viewport Flanking Three.js Stage (Left Desk+Queue & Right Growing Crowd) */}
         <DeskQueueScene
-          dilemmas={activeDilemmas}
-          scrollCursor={scrollCursor}
+          dilemmas={unlockedDilemmas}
+          officeQueue={officeQueue}
+          outsideQueue={outsideQueue}
+          scrollCursor={activeDilemmaIndex}
           activeIndex={activeDilemmaIndex}
           isWheelSpinning={isWheelSpinning}
           animationsPaused={animationsPaused}
+          advisorName={advisorName ?? DEFAULT_ADVISOR_NAME}
+          answeredCount={answeredCount}
+          answeredIds={answeredIds}
+          crowdToast={crowdToast}
+          consultantEntranceMode={consultantEntranceMode}
+          certificates={certificateTrio}
           lastVoteEvent={lastVoteEvent}
           crowdDeliveryEvent={crowdDeliveryEvent}
           onJumpSteps={stepCursor}
           onSelectFromCrowd={handleSelectFromCrowd}
+          onCrowdTravelerReady={handleCrowdTravelerReady}
+          onSelectCertificate={setSelectedCertificate}
           onToggleAnimations={toggleAnimationsPaused}
+          onChangeAdvisorName={handleSetAdvisorName}
         />
 
         {/* Centered Editorial Stream Column */}
@@ -560,13 +785,25 @@ export function DilemmaFeed() {
               <IkillemLogo animationsPaused={animationsPaused} />
             </div>
 
-            <button
-              type="button"
-              onClick={() => setIsAskModalOpen(true)}
-              className="min-h-[38px] whitespace-nowrap shrink-0 rounded-full bg-[#191919] px-5 py-1.5 text-sm font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#191919]"
-            >
-              Sor
-            </button>
+            <div className="flex items-center gap-4 shrink-0">
+              <button
+                type="button"
+                data-testid="answered-nav-button"
+                onClick={() => setIsAnsweredModalOpen(true)}
+                className="cursor-pointer whitespace-nowrap text-xs font-medium text-[#3D3A35] underline decoration-[#191919]/45 underline-offset-4 transition-colors hover:text-[#191919] hover:decoration-[#191919] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#191919] sm:text-[13px]"
+              >
+                {answeredCount > 0
+                  ? `Cevapladıklarım (${answeredCount})`
+                  : 'Cevapladıklarım'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsAskModalOpen(true)}
+                className="min-h-[38px] whitespace-nowrap shrink-0 cursor-pointer rounded-full bg-[#191919] px-5 py-1.5 text-sm font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#191919]"
+              >
+                Sor
+              </button>
+            </div>
           </header>
 
         {/* 5-Item Ergonomic Wheel Focus Window ([-1, 0, 1, 2, 3]) */}
@@ -595,6 +832,31 @@ export function DilemmaFeed() {
                 İlk ikilemi sen sor
               </button>
             </div>
+          ) : unlockedDilemmas.length === 0 ? (
+            <div className="px-6 py-20 text-center">
+              <p className="font-serif text-xl font-medium text-[#191919]">
+                Tüm soruları yanıtladın!
+              </p>
+              <p className="mt-2 text-sm text-[#6B665D]">
+                Verdiğin kararlara ve oranlara yukarıdan istediğin an bakabilirsin.
+              </p>
+              <div className="mt-5 flex items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setIsAnsweredModalOpen(true)}
+                  className="min-h-[40px] cursor-pointer rounded-full border border-[#191919] px-5 py-1.5 text-sm font-medium text-[#191919] transition-colors hover:bg-[#FAF6ED]"
+                >
+                  Cevapladıklarım ({answeredCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsAskModalOpen(true)}
+                  className="min-h-[40px] cursor-pointer rounded-full bg-[#191919] px-5 py-1.5 text-sm font-medium text-white transition-opacity hover:opacity-90"
+                >
+                  Yeni soru sor
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="flex flex-col">
               {windowSlots.map((slot) => {
@@ -620,16 +882,20 @@ export function DilemmaFeed() {
           )}
         </main>
 
-        {/* Compact Infinite Navigation Strip */}
+        {/* Compact Progressive Navigation Strip */}
         <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-[#E5E3DD] px-5 py-2 text-xs text-[#6B6B6B] sm:px-7">
           <span className="hidden truncate sm:inline">
-            ↑ ↓ Soru · ← → Cevap · Space/Enter Seç
+            {lockedCount > 0
+              ? 'Yanıtladıkça yeni soru gelir · ↑ ↓ Geçiş'
+              : '↑ ↓ Soru · ← → Cevap · Space/Enter Seç'}
           </span>
-          <span className="truncate sm:hidden">Kaydır · Dokun ve seç</span>
+          <span className="truncate sm:hidden">
+            {lockedCount > 0 ? 'Yanıtladıkça yeni soru gelir' : 'Kaydır · Dokun ve seç'}
+          </span>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              disabled={activeDilemmas.length <= 1 || isWheelSpinning}
+              disabled={activeDilemmaIndex <= 0 || isWheelSpinning}
               onClick={() => stepCursor(-1)}
               className="min-h-[34px] whitespace-nowrap shrink-0 rounded-md border border-[#E2E0DA] px-3 py-1 font-medium text-[#333333] transition-colors hover:border-[#191919] focus-visible:outline-2 focus-visible:outline-[#191919] disabled:cursor-not-allowed disabled:opacity-35"
             >
@@ -637,7 +903,7 @@ export function DilemmaFeed() {
             </button>
             <button
               type="button"
-              disabled={activeDilemmas.length <= 1 || isWheelSpinning}
+              disabled={activeDilemmaIndex >= maxCursor || isWheelSpinning}
               onClick={() => stepCursor(1)}
               className="min-h-[34px] whitespace-nowrap shrink-0 rounded-md border border-[#E2E0DA] px-3 py-1 font-medium text-[#333333] transition-colors hover:border-[#191919] focus-visible:outline-2 focus-visible:outline-[#191919] disabled:cursor-not-allowed disabled:opacity-35"
             >
@@ -648,8 +914,8 @@ export function DilemmaFeed() {
 
         {/* Mobile / Tablet (<1024px) Interactive Queue Strip */}
         <MobileQueueStrip
-          dilemmasCount={activeDilemmas.length}
-          scrollCursor={scrollCursor}
+          dilemmasCount={unlockedDilemmas.length}
+          scrollCursor={activeDilemmaIndex}
           activeIndex={activeDilemmaIndex}
           onJumpSteps={stepCursor}
         />
@@ -659,6 +925,28 @@ export function DilemmaFeed() {
           isOpen={isAskModalOpen}
           onClose={() => setIsAskModalOpen(false)}
           onSubmit={handleCreateDilemma}
+        />
+
+        <AnsweredModal
+          isOpen={isAnsweredModalOpen}
+          items={answeredDilemmas}
+          userVotes={userVotes}
+          nowMs={nowMs}
+          onClose={() => setIsAnsweredModalOpen(false)}
+        />
+
+        <WelcomeNameModal
+          isOpen={isWelcomeOpen}
+          onConfirm={handleSetAdvisorName}
+        />
+
+        <CertificateModal
+          selectedVariant={selectedCertificate}
+          certificates={certificateTrio}
+          advisorName={advisorName ?? DEFAULT_ADVISOR_NAME}
+          answeredCount={answeredCount}
+          onSelectVariant={setSelectedCertificate}
+          onClose={() => setSelectedCertificate(null)}
         />
       </div>
     </MotionConfig>

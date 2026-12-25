@@ -28,6 +28,157 @@ export const FOCUS_WINDOW_OFFSETS: readonly FocusOffset[] = [-1, 0, 1, 2, 3];
 
 export const QUESTION_MAX_LENGTH = 250;
 export const OPTION_MAX_LENGTH = 50;
+export const ADVISOR_NAME_MAX_LENGTH = 24;
+export const DEFAULT_ADVISOR_NAME = 'Danışman';
+export const INITIAL_UNLOCKED_COUNT = 7;
+export const INITIAL_CROWD_COUNT = 3;
+export const OFFICE_QUEUE_CAPACITY = 4;
+
+export interface QueuePartition {
+  officeQueue: Dilemma[];
+  outsideQueue: Dilemma[];
+  totalWaiting: number;
+}
+
+/**
+ * Single source of truth for who stands inside the office (max 4 slots)
+ * and who waits outside. Every visible person corresponds 1-to-1 to a real
+ * unlocked dilemma — no duplicates, no wrapping, no invented strangers.
+ */
+export function computeQueuePartition(
+  unlockedDilemmas: readonly Dilemma[],
+  scrollCursor: number,
+  userVotes: Readonly<Record<string, VoteChoice>>,
+  officeCapacity: number = OFFICE_QUEUE_CAPACITY
+): QueuePartition {
+  if (unlockedDilemmas.length === 0) {
+    return { officeQueue: [], outsideQueue: [], totalWaiting: 0 };
+  }
+
+  const safeCursor = clampIndex(scrollCursor, unlockedDilemmas.length);
+  const focusedId = unlockedDilemmas[safeCursor]?.id;
+
+  const officeQueue: Dilemma[] = [];
+  const officeIdSet = new Set<string>();
+
+  for (let i = safeCursor; i < unlockedDilemmas.length && officeQueue.length < officeCapacity; i++) {
+    const item = unlockedDilemmas[i];
+    if (!userVotes[item.id] || item.id === focusedId) {
+      officeQueue.push(item);
+      officeIdSet.add(item.id);
+    }
+  }
+
+  const outsideQueue: Dilemma[] = [];
+  for (let i = 0; i < unlockedDilemmas.length; i++) {
+    const item = unlockedDilemmas[i];
+    if (!userVotes[item.id] && !officeIdSet.has(item.id)) {
+      outsideQueue.push(item);
+    }
+  }
+
+  return {
+    officeQueue,
+    outsideQueue,
+    totalWaiting: officeQueue.length + outsideQueue.length,
+  };
+}
+
+export function normalizeAdvisorName(raw: string): string {
+  const cleaned = raw.trim().replace(/\s+/g, ' ').slice(0, ADVISOR_NAME_MAX_LENGTH);
+  return cleaned || DEFAULT_ADVISOR_NAME;
+}
+
+export interface AnswerGrowthOutcome {
+  choicePercent: number;
+  otherPercent: number;
+  isMajority: boolean;
+  isTie: boolean;
+  isCloseVote: boolean;
+  crowdDelta: number;
+  unlockDelta: number;
+  headline: string;
+  tone: 'majority' | 'minority' | 'close';
+}
+
+export function evaluateAnswerCrowdGrowth(input: {
+  votesA: number;
+  votesB: number;
+  choice: VoteChoice;
+  currentCrowdCount: number;
+  maxCrowdCount: number;
+  lockedQuestionsCount: number;
+  rng?: () => number;
+}): AnswerGrowthOutcome {
+  const rng = input.rng ?? Math.random;
+  const { percentA, percentB } = calculatePercentages(input.votesA, input.votesB);
+  const choicePercent = input.choice === 'A' ? percentA : percentB;
+  const otherPercent = input.choice === 'A' ? percentB : percentA;
+  const margin = Math.abs(choicePercent - otherPercent);
+  const isTie = choicePercent === otherPercent;
+  const isMajority = choicePercent > otherPercent;
+  const isCloseVote = margin <= 12;
+
+  // Both majority AND minority answers attract new visitors organically,
+  // strictly capped by actual remaining locked questions and plaza capacity.
+  const roll = rng();
+  let rawDelta = 1;
+  if (isTie) {
+    rawDelta = roll < 0.45 ? 3 : 2;
+  } else if (isMajority) {
+    rawDelta = roll < 0.35 ? 1 : roll < 0.80 ? 2 : 3;
+  } else if (isCloseVote) {
+    rawDelta = roll < 0.30 ? 1 : roll < 0.78 ? 2 : 3;
+  } else {
+    rawDelta = roll < 0.38 ? 1 : roll < 0.82 ? 2 : 3;
+  }
+
+  const remainingCrowdSpace = Math.max(0, input.maxCrowdCount - input.currentCrowdCount);
+  const remainingLocked = Math.max(0, input.lockedQuestionsCount);
+  const unlockDelta = Math.min(rawDelta, remainingLocked, remainingCrowdSpace);
+  const crowdDelta = unlockDelta;
+
+  let tone: 'majority' | 'minority' | 'close';
+  let headline: string;
+
+  if (isTie) {
+    tone = 'close';
+    headline =
+      unlockDelta > 0
+        ? `Dengeyi bozdun · +${unlockDelta} yeni soru sıraya girdi`
+        : 'Dengeyi bozdun · Bekleyen sorular masaya yaklaştı';
+  } else if (isMajority) {
+    tone = isCloseVote ? 'close' : 'majority';
+    if (unlockDelta > 0) {
+      headline = isCloseVote
+        ? `Kıl payı çoğunluk · +${unlockDelta} yeni kişi sıraya geldi`
+        : `Çoğunlukla aynı fikir · +${unlockDelta} yeni kişi geldi`;
+    } else {
+      headline = 'Tüm sorular sıraya alındı · Kalanları yanıtla';
+    }
+  } else {
+    tone = isCloseVote ? 'close' : 'minority';
+    if (unlockDelta > 0) {
+      headline = isCloseVote
+        ? `Farklı bakış ilgi çekti · +${unlockDelta} yeni kişi geldi`
+        : `Cesur azınlık görüşü · +${unlockDelta} kişi merak edip geldi`;
+    } else {
+      headline = 'Farklı görüş kaydedildi · Sıradaki sorular hazır';
+    }
+  }
+
+  return {
+    choicePercent,
+    otherPercent,
+    isMajority,
+    isTie,
+    isCloseVote,
+    crowdDelta,
+    unlockDelta,
+    headline,
+    tone,
+  };
+}
 
 export function filterActiveDilemmas(dilemmas: Dilemma[], nowMs: number = Date.now()): Dilemma[] {
   return dilemmas.filter((d) => new Date(d.expires_at).getTime() > nowMs);
@@ -43,7 +194,11 @@ export function clampIndex(index: number, length: number): number {
   return Math.max(0, Math.min(index, length - 1));
 }
 
-export function getFocusWindowSlots(dilemmas: Dilemma[], scrollCursor: number): WindowSlot[] {
+export function getFocusWindowSlots(
+  dilemmas: Dilemma[],
+  scrollCursor: number,
+  options?: { bounded?: boolean }
+): WindowSlot[] {
   const length = dilemmas.length;
   if (length === 0) {
     return FOCUS_WINDOW_OFFSETS.map((offset) => ({
@@ -54,8 +209,10 @@ export function getFocusWindowSlots(dilemmas: Dilemma[], scrollCursor: number): 
     }));
   }
 
-  // Infinite circular wrap-around when there are at least 5 active dilemmas
-  if (length >= 5) {
+  const bounded = options?.bounded ?? false;
+
+  // Infinite circular wrap-around when unlocked and there are at least 5 active dilemmas
+  if (!bounded && length >= 5) {
     return FOCUS_WINDOW_OFFSETS.map((offset) => {
       const virtualIndex = scrollCursor + offset;
       const targetIndex = wrapIndex(virtualIndex, length);
@@ -68,8 +225,8 @@ export function getFocusWindowSlots(dilemmas: Dilemma[], scrollCursor: number): 
     });
   }
 
-  // Graceful bounded window when fewer than 5 dilemmas exist
-  const safeIndex = wrapIndex(scrollCursor, length);
+  // Bounded window: strictly hides locked/unreached dilemmas beyond [0, length - 1]
+  const safeIndex = bounded ? clampIndex(scrollCursor, length) : wrapIndex(scrollCursor, length);
   return FOCUS_WINDOW_OFFSETS.map((offset) => {
     const rawTarget = safeIndex + offset;
     const dilemma = rawTarget >= 0 && rawTarget < length ? dilemmas[rawTarget] : null;

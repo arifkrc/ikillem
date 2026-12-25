@@ -1,4 +1,10 @@
 import * as THREE from 'three';
+import {
+  getCertificateBySlot,
+  type CertificateMeta,
+  type CertificateTrio,
+  type CertificateVariant,
+} from '../components/CertificateModal';
 
 export type BubbleMode = 'front' | 'waiting' | 'voted_a' | 'voted_b';
 
@@ -21,9 +27,18 @@ export interface VisitorRig {
 
 export interface ConsultantRig {
   root: THREE.Group;
+  bodyGroup: THREE.Group;
   headGroup: THREE.Group;
+  leftLegPivot: THREE.Group;
+  rightLegPivot: THREE.Group;
   leftArmPivot: THREE.Group;
   rightArmPivot: THREE.Group;
+}
+
+export interface DeskRig {
+  group: THREE.Group;
+  laptopLidPivot: THREE.Group;
+  screenMat: THREE.MeshStandardMaterial;
 }
 
 export interface QueueWaypoint {
@@ -158,6 +173,42 @@ export const RIGHT_CROWD_SLOTS: readonly CrowdSlot[] = [
   { x: 7.98, z: 4.40, scale: 1.09, phase: 5.2, yawBias: -0.07 },
   { x: 8.84, z: 4.30, scale: 1.09, phase: 1.7, yawBias: -0.11 },
 ];
+
+// Sort crowd slots by proximity to the right security entrance gate so the initial small crowd
+// clusters naturally near the office door and expands organically outward as answers accrue.
+export const CROWD_FILL_ORDER: readonly number[] = RIGHT_CROWD_SLOTS.map((slot, idx) => ({
+  idx,
+  dist: Math.hypot((slot.x - 3.55) * 1.05, slot.z - 0.25),
+}))
+  .sort((a, b) => a.dist - b.dist)
+  .map((entry) => entry.idx);
+
+export const CROWD_RANK_BY_SLOT: readonly number[] = (() => {
+  const ranks = new Array<number>(RIGHT_CROWD_SLOTS.length).fill(0);
+  CROWD_FILL_ORDER.forEach((slotIdx, rank) => {
+    ranks[slotIdx] = rank;
+  });
+  return ranks;
+})();
+
+export interface DeskNameplateHandle {
+  group: THREE.Group;
+  update: (advisorName: string) => void;
+  dispose: () => void;
+}
+
+export interface CertificateHitTarget {
+  variant: CertificateVariant;
+  mesh: THREE.Mesh;
+  frameGroup: THREE.Group;
+}
+
+export interface OfficeCertificatesHandle {
+  group: THREE.Group;
+  hitTargets: CertificateHitTarget[];
+  update: (advisorName: string, answeredCount: number) => void;
+  dispose: () => void;
+}
 
 const VISITOR_COLORS = [
   0x5c8d76, // sage
@@ -1318,7 +1369,413 @@ export function createEnvironmentStage(shadowTex: THREE.CanvasTexture): THREE.Gr
   return stage;
 }
 
-export function createConsultationDesk(shadowTex: THREE.CanvasTexture): THREE.Group {
+function fitCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  fontWeight: string,
+  maxSizePx: number,
+  minSizePx: number,
+  fontFamily: string
+): number {
+  let size = maxSizePx;
+  while (size > minSizePx) {
+    ctx.font = `${fontWeight} ${size}px ${fontFamily}`;
+    if (ctx.measureText(text).width <= maxWidth) return size;
+    size -= 2;
+  }
+  ctx.font = `${fontWeight} ${minSizePx}px ${fontFamily}`;
+  return minSizePx;
+}
+
+function drawDeskNameplateCanvas(
+  canvas: HTMLCanvasElement,
+  advisorName: string
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  // Brushed brass plate background
+  const grad = ctx.createLinearGradient(0, 0, w, h);
+  grad.addColorStop(0, '#E6C97D');
+  grad.addColorStop(0.5, '#D4B263');
+  grad.addColorStop(1, '#BC9746');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle recessed dark border
+  ctx.strokeStyle = '#5F491C';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(10, 10, w - 20, h - 20);
+  ctx.strokeStyle = 'rgba(255, 248, 220, 0.55)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(18, 18, w - 36, h - 36);
+
+  // Corner pins
+  const pins: Array<[number, number]> = [
+    [28, 28],
+    [w - 28, 28],
+    [28, h - 28],
+    [w - 28, h - 28],
+  ];
+  ctx.fillStyle = '#4A3815';
+  pins.forEach(([px, py]) => {
+    ctx.beginPath();
+    ctx.arc(px, py, 5, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  const displayName = (advisorName.trim() || 'Danışman').toUpperCase();
+  fitCanvasText(ctx, displayName, w - 68, '700', 68, 32, '"Lora", Georgia, serif');
+  ctx.fillStyle = '#140F05';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(displayName, w / 2, h * 0.43);
+
+  ctx.font = '700 24px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.fillStyle = '#4A3611';
+  ctx.fillText('DANIŞMAN', w / 2, h * 0.77);
+}
+
+export function createDeskNameplate(
+  initialName: string,
+  maxAnisotropy = 4
+): DeskNameplateHandle {
+  const group = new THREE.Group();
+  // Placed cleanly on front edge of desk, angled slightly right-front toward camera and queue
+  group.position.set(0.20, 0.8225, 0.60);
+  group.rotation.y = 0.50;
+
+  const walnutMat = new THREE.MeshStandardMaterial({
+    color: 0x4b3320,
+    roughness: 0.55,
+    metalness: 0.08,
+  });
+
+  // Solid triangular prism wooden stand whose front (+Z) sloped face tilts toward the elevated camera
+  const standWidth = 0.56;
+  const shape = new THREE.Shape();
+  shape.moveTo(-0.085, 0);
+  shape.lineTo(0.085, 0);
+  shape.lineTo(0.015, 0.165);
+  shape.lineTo(-0.045, 0.165);
+  shape.closePath();
+
+  const standGeo = new THREE.ExtrudeGeometry(shape, {
+    depth: standWidth,
+    bevelEnabled: true,
+    bevelThickness: 0.008,
+    bevelSize: 0.006,
+    bevelSegments: 1,
+  });
+  standGeo.translate(0, 0, -standWidth * 0.5);
+  // Rotate -PI/2 so shape +X slope maps directly onto local +Z facing the camera
+  standGeo.rotateY(-Math.PI / 2);
+
+  const standMesh = new THREE.Mesh(standGeo, walnutMat);
+  standMesh.castShadow = true;
+  standMesh.receiveShadow = true;
+  group.add(standMesh);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 160;
+  drawDeskNameplateCanvas(canvas, initialName);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = Math.min(8, Math.max(1, maxAnisotropy));
+
+  const plateMat = new THREE.MeshStandardMaterial({
+    map: texture,
+    roughness: 0.30,
+    metalness: 0.36,
+  });
+
+  // Slope goes from (z=0.085, y=0) to (z=0.015, y=0.165): angle = atan2(0.07, 0.165) = 0.401 rad
+  const slopeAngle = Math.atan2(0.07, 0.165);
+  const plateMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.53, 0.155), plateMat);
+  plateMesh.position.set(0, 0.088, 0.064);
+  plateMesh.rotation.x = -slopeAngle;
+  group.add(plateMesh);
+
+  let lastName = initialName;
+
+  return {
+    group,
+    update(advisorName: string) {
+      if (advisorName === lastName) return;
+      lastName = advisorName;
+      drawDeskNameplateCanvas(canvas, advisorName);
+      texture.needsUpdate = true;
+    },
+    dispose() {
+      texture.dispose();
+      plateMat.dispose();
+      standGeo.dispose();
+      walnutMat.dispose();
+    },
+  };
+}
+
+function drawCertificateCanvas(
+  canvas: HTMLCanvasElement,
+  meta: CertificateMeta,
+  advisorName: string,
+  answeredCount: number
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  // Richer parchment paper background so wall plaques never wash out under daylight
+  const paperGrad = ctx.createLinearGradient(0, 0, w, h);
+  paperGrad.addColorStop(0, '#F7F0DE');
+  paperGrad.addColorStop(1, '#E6D9BA');
+  ctx.fillStyle = paperGrad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Double engraved frame borders
+  ctx.strokeStyle = meta.accent;
+  ctx.lineWidth = 10;
+  ctx.strokeRect(20, 20, w - 40, h - 40);
+  ctx.strokeStyle = 'rgba(25, 25, 25, 0.35)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(36, 36, w - 72, h - 72);
+
+  // Top crest seal
+  ctx.fillStyle = meta.accent;
+  ctx.beginPath();
+  ctx.arc(w / 2, 100, 24, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#F7F0DE';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(w / 2, 100, 15, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = '700 22px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.fillStyle = '#4A463E';
+  ctx.fillText(meta.kicker, w / 2, 162);
+
+  // Wrap funny title cleanly onto 2 lines for maximum wall legibility
+  const words = meta.title.split(' ');
+  const line1 = words.slice(0, Math.ceil(words.length / 2)).join(' ');
+  const line2 = words.slice(Math.ceil(words.length / 2)).join(' ');
+  fitCanvasText(ctx, line1, w - 82, '700', 40, 26, '"Lora", Georgia, serif');
+  ctx.fillStyle = '#111111';
+  ctx.fillText(line1, w / 2, 212);
+  if (line2) {
+    fitCanvasText(ctx, line2, w - 82, '700', 40, 26, '"Lora", Georgia, serif');
+    ctx.fillText(line2, w / 2, 256);
+  }
+
+  // Hairline divider
+  ctx.strokeStyle = meta.accent;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(w * 0.22, 294);
+  ctx.lineTo(w * 0.78, 294);
+  ctx.stroke();
+
+  // Prominent advisor name
+  const displayName = advisorName.trim() || 'Danışman';
+  fitCanvasText(ctx, displayName, w - 72, '700', 76, 36, '"Lora", Georgia, serif');
+  ctx.fillStyle = '#0D0D0D';
+  ctx.fillText(displayName, w / 2, 364);
+
+  // Witty wall subtitle / dynamic decision counter
+  const subtitle = meta.getWallSubtitle(answeredCount);
+  fitCanvasText(ctx, subtitle, w - 80, '700', 29, 22, '"Plus Jakarta Sans", system-ui, sans-serif');
+  ctx.fillStyle = meta.accent;
+  ctx.fillText(subtitle, w / 2, 434);
+
+  // Decorative signature line
+  ctx.strokeStyle = 'rgba(25, 25, 25, 0.42)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(88, 502);
+  ctx.lineTo(w - 88, 502);
+  ctx.stroke();
+
+  ctx.font = 'italic 22px "Lora", Georgia, serif';
+  ctx.fillStyle = '#3F3B34';
+  ctx.fillText(meta.signature, w / 2, 480);
+
+  // Wax seal at bottom with certificate initials
+  ctx.fillStyle = meta.sealColor;
+  ctx.beginPath();
+  ctx.arc(w / 2, 578, 32, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#E6C97D';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.arc(w / 2, 578, 23, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = '#FCF8EE';
+  ctx.font = '700 22px "Lora", Georgia, serif';
+  ctx.fillText(meta.sealInitials, w / 2, 580);
+}
+
+export function createOfficeCertificates(
+  initialName: string,
+  initialAnsweredCount: number,
+  certificates: CertificateTrio,
+  maxAnisotropy = 4
+): OfficeCertificatesHandle {
+  const group = new THREE.Group();
+  // Mounted neatly inside the middle bay of the back glass wall (mullions at -5.92 and -4.28),
+  // elevated clear of the seated consultant and water cooler while keeping the park visible around it.
+  group.position.set(-5.10, 1.80, -3.59);
+
+  const walnutMat = new THREE.MeshStandardMaterial({
+    color: 0x573b26,
+    roughness: 0.62,
+    metalness: 0.06,
+  });
+  const backingMat = new THREE.MeshStandardMaterial({
+    color: 0xe5dcc9,
+    roughness: 0.9,
+  });
+  const frameMat = new THREE.MeshStandardMaterial({
+    color: 0x2a2018,
+    roughness: 0.5,
+    metalness: 0.14,
+  });
+  const goldTrimMat = new THREE.MeshStandardMaterial({
+    color: 0xc9a24b,
+    roughness: 0.35,
+    metalness: 0.65,
+  });
+
+  // Slim gallery mounting panel spanning inside the back bay
+  const panel = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.82, 0.045), backingMat);
+  panel.castShadow = true;
+  panel.receiveShadow = true;
+  group.add(panel);
+
+  const topRail = new THREE.Mesh(new THREE.BoxGeometry(1.60, 0.04, 0.065), walnutMat);
+  topRail.position.y = 0.415;
+  const bottomRail = new THREE.Mesh(new THREE.BoxGeometry(1.60, 0.04, 0.065), walnutMat);
+  bottomRail.position.y = -0.415;
+  group.add(topRail, bottomRail);
+
+  const specs: Array<{
+    variant: CertificateVariant;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }> = [
+    { variant: 'left', x: -0.49, y: -0.01, w: 0.44, h: 0.60 },
+    { variant: 'center', x: 0, y: 0.01, w: 0.47, h: 0.65 },
+    { variant: 'right', x: 0.49, y: -0.01, w: 0.44, h: 0.60 },
+  ];
+
+  const certs: Array<{
+    variant: CertificateVariant;
+    canvas: HTMLCanvasElement;
+    texture: THREE.CanvasTexture;
+    material: THREE.MeshStandardMaterial;
+  }> = [];
+  const hitTargets: CertificateHitTarget[] = [];
+
+  specs.forEach((spec) => {
+    const frameGroup = new THREE.Group();
+    frameGroup.position.set(spec.x, spec.y, 0.032);
+
+    const outerFrame = new THREE.Mesh(
+      new THREE.BoxGeometry(spec.w + 0.045, spec.h + 0.045, 0.025),
+      frameMat
+    );
+    outerFrame.castShadow = true;
+    frameGroup.add(outerFrame);
+
+    const goldBorder = new THREE.Mesh(
+      new THREE.PlaneGeometry(spec.w + 0.016, spec.h + 0.016),
+      goldTrimMat
+    );
+    goldBorder.position.z = 0.0135;
+    frameGroup.add(goldBorder);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 480;
+    canvas.height = 660;
+    const meta = getCertificateBySlot(certificates, spec.variant);
+    drawCertificateCanvas(canvas, meta, initialName, initialAnsweredCount);
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = Math.min(8, Math.max(1, maxAnisotropy));
+
+    // Use matte paper material so sunlight doesn't wash out certificate ink
+    const material = new THREE.MeshStandardMaterial({
+      map: texture,
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+
+    const paper = new THREE.Mesh(new THREE.PlaneGeometry(spec.w, spec.h), material);
+    paper.position.z = 0.015;
+    paper.userData = { zone: 'certificate', certificateVariant: spec.variant };
+    frameGroup.add(paper);
+
+    // Generous invisible hit plane slightly in front of each frame for crisp hover/click targeting
+    const hitMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(spec.w + 0.06, spec.h + 0.06),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    hitMesh.position.z = 0.03;
+    hitMesh.userData = { zone: 'certificate', certificateVariant: spec.variant };
+    frameGroup.add(hitMesh);
+
+    group.add(frameGroup);
+    certs.push({ variant: spec.variant, canvas, texture, material });
+    hitTargets.push({ variant: spec.variant, mesh: hitMesh, frameGroup });
+  });
+
+  let lastName = initialName;
+  let lastCount = initialAnsweredCount;
+
+  return {
+    group,
+    hitTargets,
+    update(advisorName: string, answeredCount: number) {
+      if (advisorName === lastName && answeredCount === lastCount) return;
+      lastName = advisorName;
+      lastCount = answeredCount;
+      certs.forEach((cert) => {
+        const meta = getCertificateBySlot(certificates, cert.variant);
+        drawCertificateCanvas(cert.canvas, meta, advisorName, answeredCount);
+        cert.texture.needsUpdate = true;
+      });
+    },
+    dispose() {
+      certs.forEach((cert) => {
+        cert.texture.dispose();
+        cert.material.dispose();
+      });
+      hitTargets.forEach((target) => {
+        target.mesh.geometry.dispose();
+        (target.mesh.material as THREE.Material).dispose();
+      });
+      walnutMat.dispose();
+      backingMat.dispose();
+      frameMat.dispose();
+      goldTrimMat.dispose();
+    },
+  };
+}
+
+export function createConsultationDesk(shadowTex: THREE.CanvasTexture): DeskRig {
   const desk = new THREE.Group();
   desk.position.set(DESK_POSITION.x, 0, DESK_POSITION.z);
   desk.rotation.y = -0.22;
@@ -1338,10 +1795,15 @@ export function createConsultationDesk(shadowTex: THREE.CanvasTexture): THREE.Gr
     roughness: 0.25,
     metalness: 0.8,
   });
+  const keyboardMat = new THREE.MeshStandardMaterial({
+    color: 0x2a2d32,
+    roughness: 0.72,
+    metalness: 0.12,
+  });
   const screenMat = new THREE.MeshStandardMaterial({
     color: 0xfffcf2,
     emissive: 0xfef3c7,
-    emissiveIntensity: 0.35,
+    emissiveIntensity: 0.0,
     roughness: 0.2,
   });
   const mugMat = new THREE.MeshStandardMaterial({
@@ -1374,26 +1836,36 @@ export function createConsultationDesk(shadowTex: THREE.CanvasTexture): THREE.Gr
     desk.add(leg);
   });
 
-  // Open Laptop facing the seated consultant (-X)
+  // Hinged Laptop facing the seated consultant (-X) so lid starts closed flat and swings open
   const laptopGroup = new THREE.Group();
-  laptopGroup.position.set(-0.08, 0.83, -0.04);
+  laptopGroup.position.set(-0.08, 0.833, -0.04);
   laptopGroup.rotation.y = 0.12;
 
   const laptopBase = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.022, 0.4), metalMat);
   laptopBase.castShadow = true;
   laptopGroup.add(laptopBase);
 
-  const laptopLid = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.26, 0.4), metalMat);
-  laptopLid.position.set(0.15, 0.13, 0);
-  laptopLid.rotation.z = -0.22;
+  const keyboard = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.008, 0.32), keyboardMat);
+  keyboard.position.set(0.02, 0.013, 0);
+  laptopGroup.add(keyboard);
+
+  // Hinge pivot on the rear (+X) edge of the laptop base:
+  // rotation.z = +PI/2 folds lid flat down onto the keyboard; rotation.z = -0.22 opens it toward consultant
+  const laptopLidPivot = new THREE.Group();
+  laptopLidPivot.position.set(0.155, 0.011, 0);
+  laptopLidPivot.rotation.z = Math.PI / 2;
+
+  const laptopLid = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.26, 0.4), metalMat);
+  laptopLid.position.set(0, 0.13, 0);
   laptopLid.castShadow = true;
-  laptopGroup.add(laptopLid);
+  laptopLidPivot.add(laptopLid);
 
   const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.22), screenMat);
-  screen.position.set(0.135, 0.13, 0);
+  screen.position.set(-0.0115, 0.13, 0);
   screen.rotation.y = -Math.PI / 2;
-  screen.rotation.x = 0.22;
-  laptopGroup.add(screen);
+  laptopLidPivot.add(screen);
+
+  laptopGroup.add(laptopLidPivot);
   desk.add(laptopGroup);
 
   const mug = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.054, 0.13, 12), mugMat);
@@ -1412,29 +1884,26 @@ export function createConsultationDesk(shadowTex: THREE.CanvasTexture): THREE.Gr
   shadow.position.y = 0.025;
   desk.add(shadow);
 
-  return desk;
+  return { group: desk, laptopLidPivot, screenMat };
 }
 
-export function createSeatedConsultant(shadowTex: THREE.CanvasTexture): ConsultantRig {
-  const root = new THREE.Group();
-  root.position.set(CONSULTANT_POSITION.x, 0, CONSULTANT_POSITION.z);
-  root.rotation.y = -0.22;
+export function createOfficeChair(shadowTex: THREE.CanvasTexture): THREE.Group {
+  const chair = new THREE.Group();
+  chair.position.set(CONSULTANT_POSITION.x, 0, CONSULTANT_POSITION.z);
+  chair.rotation.y = -0.22;
 
   const chairMat = new THREE.MeshStandardMaterial({ color: 0x7c5838, roughness: 0.72 });
-  const sweaterMat = new THREE.MeshStandardMaterial({ color: 0x1f2421, roughness: 0.85 });
-  const skinMat = new THREE.MeshStandardMaterial({ color: 0xeac2a4, roughness: 0.58 });
-  const hairMat = new THREE.MeshStandardMaterial({ color: 0x261f1b, roughness: 0.75 });
-  const pantsMat = new THREE.MeshStandardMaterial({ color: 0x3a3d42, roughness: 0.88 });
 
   const seat = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.07, 0.48), chairMat);
   seat.position.set(-0.08, 0.44, 0);
   seat.castShadow = true;
-  root.add(seat);
+  seat.receiveShadow = true;
+  chair.add(seat);
 
   const backrest = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.52, 0.46), chairMat);
   backrest.position.set(-0.29, 0.71, 0);
   backrest.castShadow = true;
-  root.add(backrest);
+  chair.add(backrest);
 
   [
     [-0.27, -0.19],
@@ -1444,17 +1913,62 @@ export function createSeatedConsultant(shadowTex: THREE.CanvasTexture): Consulta
   ].forEach(([cx, cz]) => {
     const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.02, 0.43, 8), chairMat);
     leg.position.set(cx, 0.215, cz);
-    root.add(leg);
+    leg.castShadow = true;
+    chair.add(leg);
   });
 
-  const thighs = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.15, 0.34), pantsMat);
-  thighs.position.set(0.06, 0.53, 0);
-  root.add(thighs);
+  const shadowMat = new THREE.MeshBasicMaterial({
+    map: shadowTex,
+    transparent: true,
+    depthWrite: false,
+    opacity: 0.42,
+  });
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.85, 0.85), shadowMat);
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.set(-0.06, 0.022, 0);
+  chair.add(shadow);
+
+  return chair;
+}
+
+export function createSeatedConsultant(shadowTex: THREE.CanvasTexture): ConsultantRig {
+  const root = new THREE.Group();
+  root.position.set(CONSULTANT_POSITION.x, 0, CONSULTANT_POSITION.z);
+  root.rotation.y = -0.22;
+
+  const bodyGroup = new THREE.Group();
+  root.add(bodyGroup);
+
+  const sweaterMat = new THREE.MeshStandardMaterial({ color: 0x1f2421, roughness: 0.85 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: 0xeac2a4, roughness: 0.58 });
+  const hairMat = new THREE.MeshStandardMaterial({ color: 0x261f1b, roughness: 0.75 });
+  const pantsMat = new THREE.MeshStandardMaterial({ color: 0x3a3d42, roughness: 0.88 });
+  const shoeMat = new THREE.MeshStandardMaterial({ color: 0x1c1d1f, roughness: 0.48 });
+
+  // Articulated legs: straight down when walking (rotZ = 0), bent forward onto chair when seated (rotZ = +PI/2)
+  const makeLegPivot = (zOffset: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(-0.05, 0.49, zOffset);
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.42, 0.13), pantsMat);
+    leg.position.y = -0.21;
+    leg.castShadow = true;
+    const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.075, 0.14), shoeMat);
+    shoe.position.set(0.035, -0.42, 0);
+    pivot.add(leg, shoe);
+    return pivot;
+  };
+
+  const leftLegPivot = makeLegPivot(-0.10);
+  const rightLegPivot = makeLegPivot(0.10);
+  // Default seated posture
+  leftLegPivot.rotation.z = Math.PI / 2 - 0.08;
+  rightLegPivot.rotation.z = Math.PI / 2 - 0.08;
+  bodyGroup.add(leftLegPivot, rightLegPivot);
 
   const torso = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.48, 0.42), sweaterMat);
   torso.position.set(-0.08, 0.79, 0);
   torso.castShadow = true;
-  root.add(torso);
+  bodyGroup.add(torso);
 
   const headGroup = new THREE.Group();
   headGroup.position.set(-0.05, 1.14, 0);
@@ -1474,7 +1988,7 @@ export function createSeatedConsultant(shadowTex: THREE.CanvasTexture): Consulta
     headGroup.add(eye);
   });
 
-  root.add(headGroup);
+  bodyGroup.add(headGroup);
 
   const leftArmPivot = new THREE.Group();
   leftArmPivot.position.set(-0.04, 0.94, -0.25);
@@ -1482,7 +1996,7 @@ export function createSeatedConsultant(shadowTex: THREE.CanvasTexture): Consulta
   leftArm.position.set(0.15, -0.06, 0);
   leftArm.castShadow = true;
   leftArmPivot.add(leftArm);
-  root.add(leftArmPivot);
+  bodyGroup.add(leftArmPivot);
 
   const rightArmPivot = new THREE.Group();
   rightArmPivot.position.set(-0.04, 0.94, 0.25);
@@ -1490,20 +2004,28 @@ export function createSeatedConsultant(shadowTex: THREE.CanvasTexture): Consulta
   rightArm.position.set(0.15, -0.06, 0);
   rightArm.castShadow = true;
   rightArmPivot.add(rightArm);
-  root.add(rightArmPivot);
+  bodyGroup.add(rightArmPivot);
 
   const shadowMat = new THREE.MeshBasicMaterial({
     map: shadowTex,
     transparent: true,
     depthWrite: false,
-    opacity: 0.55,
+    opacity: 0.48,
   });
-  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.9), shadowMat);
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(0.82, 0.82), shadowMat);
   shadow.rotation.x = -Math.PI / 2;
   shadow.position.y = 0.025;
   root.add(shadow);
 
-  return { root, headGroup, leftArmPivot, rightArmPivot };
+  return {
+    root,
+    bodyGroup,
+    headGroup,
+    leftLegPivot,
+    rightLegPivot,
+    leftArmPivot,
+    rightArmPivot,
+  };
 }
 
 interface VisitorSharedResources {
